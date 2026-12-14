@@ -1,0 +1,238 @@
+"""Tests for profiles, workflows, Colab notebook, smoke test, LF endings, and secret scan."""
+
+# 1. Standard Library
+import base64
+import importlib.util
+import json
+from pathlib import Path
+import re
+
+# 2. Third-Party Libraries
+import httpx
+import yaml
+
+# 3. Local Application / Library
+from colab_node.config import PROJECT_ROOT, load_config
+
+
+EXPECTED_PROFILES = ["default.yaml", "llm-only.yaml", "comfyui-only.yaml"]
+
+SECRET_PATTERNS = [
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(r"lafresh\.com\.tw", re.IGNORECASE),
+]
+
+TEXT_SUFFIXES = {
+    ".py",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".ipynb",
+    ".sh",
+    ".ps1",
+    ".md",
+    ".toml",
+    ".gitignore",
+    ".gitattributes",
+    ".example",
+}
+
+
+def test_all_profiles_parse_and_load() -> None:
+    profiles_dir = PROJECT_ROOT / "profiles"
+    for filename in EXPECTED_PROFILES:
+        path = profiles_dir / filename
+        assert path.is_file(), f"Missing profile: {filename}"
+
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(raw, dict)
+        for key in ("name", "initial_module", "gateway", "auth", "modules"):
+            assert key in raw, f"{filename} missing key '{key}'"
+
+        cfg = load_config(path, env={"NODE_API_KEY": "profile-test-key"})
+        assert cfg.gateway.host == "127.0.0.1"
+        assert cfg.gateway.port == 8000
+        assert cfg.auth.username == "admin"
+        assert cfg.llm.model_hf_repo
+        assert cfg.comfyui.checkpoint_filename == "flux1-dev-fp8.safetensors"
+
+    default_cfg = load_config("default", env={})
+    assert default_cfg.llm.enabled is True
+    assert default_cfg.comfyui.enabled is True
+    assert default_cfg.auth.api_key_generated is True
+    assert len(default_cfg.auth.api_key) >= 24
+
+    llm_cfg = load_config("llm-only", env={"NODE_API_KEY": "k"})
+    assert llm_cfg.llm.enabled is True
+    assert llm_cfg.comfyui.enabled is False
+
+    comfy_cfg = load_config("comfyui-only", env={"NODE_API_KEY": "k"})
+    assert comfy_cfg.llm.enabled is False
+    assert comfy_cfg.comfyui.enabled is True
+
+
+def test_workflows_are_valid_comfyui_json() -> None:
+    # 1. UI graph workflow for ComfyUI WebUI
+    ui_path = PROJECT_ROOT / "workflows" / "flux_dev_fp8_basic.json"
+    assert ui_path.is_file()
+    ui_data = json.loads(ui_path.read_text(encoding="utf-8"))
+
+    assert isinstance(ui_data.get("nodes"), list) and len(ui_data["nodes"]) >= 6
+    assert isinstance(ui_data.get("links"), list) and len(ui_data["links"]) >= 6
+    assert ui_data["last_node_id"] >= len(ui_data["nodes"])
+    assert ui_data["last_link_id"] >= len(ui_data["links"])
+
+    node_ids = {node["id"] for node in ui_data["nodes"]}
+    node_types = {node["type"] for node in ui_data["nodes"]}
+    assert "CheckpointLoaderSimple" in node_types
+    assert "KSampler" in node_types
+    assert "SaveImage" in node_types
+
+    ckpt_nodes = [
+        n for n in ui_data["nodes"] if n["type"] == "CheckpointLoaderSimple"
+    ]
+    assert ckpt_nodes[0]["widgets_values"] == ["flux1-dev-fp8.safetensors"]
+
+    for link in ui_data["links"]:
+        assert link[1] in node_ids
+        assert link[3] in node_ids
+
+    # 2. API prompt workflow for /v1/images/generations
+    api_path = PROJECT_ROOT / "workflows" / "flux_dev_fp8_api.json"
+    assert api_path.is_file()
+    api_data = json.loads(api_path.read_text(encoding="utf-8"))
+    assert isinstance(api_data, dict)
+
+    api_classes = {node["class_type"] for node in api_data.values()}
+    assert {
+        "CheckpointLoaderSimple",
+        "CLIPTextEncode",
+        "FluxGuidance",
+        "EmptySD3LatentImage",
+        "KSampler",
+        "VAEDecode",
+        "SaveImage",
+    }.issubset(api_classes)
+    assert api_data["1"]["inputs"]["ckpt_name"] == "flux1-dev-fp8.safetensors"
+
+
+def test_colab_notebook_structure_and_params() -> None:
+    nb_path = PROJECT_ROOT / "notebooks" / "colab_ai_node.ipynb"
+    assert nb_path.is_file()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+
+    assert nb["nbformat"] == 4
+    assert isinstance(nb.get("cells"), list) and len(nb["cells"]) >= 3
+
+    combined_code = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in nb["cells"]
+        if cell.get("cell_type") == "code"
+    )
+    assert "PROFILE" in combined_code and "#@param" in combined_code
+    assert "AUTH_PASSWORD" in combined_code
+    assert "HF_TOKEN" in combined_code
+    assert "https://github.com/Reikin/colab-ai-node.git" in combined_code
+    assert "scripts/bootstrap_colab.sh" in combined_code
+
+
+def test_local_docker_compose_valid_yaml() -> None:
+    compose_path = PROJECT_ROOT / "local" / "docker-compose.yml"
+    assert compose_path.is_file()
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    assert "open-webui" in compose["services"]
+    service = compose["services"]["open-webui"]
+    assert "3000:8080" in service["ports"]
+    assert any("open-webui-data" in vol for vol in service["volumes"])
+
+
+def test_smoke_test_script_helpers(tmp_path: Path) -> None:
+    script_path = PROJECT_ROOT / "scripts" / "smoke_test.py"
+    assert script_path.is_file()
+    spec = importlib.util.spec_from_file_location("smoke_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert (
+        module.normalize_base_url("https://demo.trycloudflare.com/v1/")
+        == "https://demo.trycloudflare.com"
+    )
+
+    sample_png = b"\x89PNG\r\n\x1a\nsmoke-test-bytes"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen-test"}]})
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "你好，我是測試節點！"}}]
+                },
+            )
+        if request.url.path == "/v1/images/generations":
+            return httpx.Response(
+                200,
+                json={
+                    "created": 1700000000,
+                    "data": [
+                        {"b64_json": base64.b64encode(sample_png).decode("ascii")}
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        headers = {"Authorization": "Bearer dummy"}
+        reply = module.run_chat_test(
+            client, "https://demo.trycloudflare.com", headers, "測試問題"
+        )
+        assert "測試節點" in reply
+
+        out_file = tmp_path / "test_output.png"
+        saved = module.run_image_test(
+            client,
+            "https://demo.trycloudflare.com",
+            headers,
+            prompt="a cat",
+            size="512x512",
+            output_path=out_file,
+        )
+        assert saved.read_bytes() == sample_png
+
+
+def test_repo_has_no_secrets_and_uses_lf_line_endings() -> None:
+    skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", "dist", "build"}
+    checked_files = 0
+
+    for path in PROJECT_ROOT.rglob("*"):
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {
+            ".gitignore",
+            ".gitattributes",
+        }:
+            continue
+
+        raw_bytes = path.read_bytes()
+        assert b"\r\n" not in raw_bytes, f"CRLF detected in {path}"
+
+        text = raw_bytes.decode("utf-8")
+        # Avoid false-positive self-match on regex definitions inside this test file
+        if path.resolve() != Path(__file__).resolve():
+            for pattern in SECRET_PATTERNS:
+                match = pattern.search(text)
+                assert match is None, (
+                    f"Suspected secret matching {pattern.pattern} in {path}"
+                )
+        checked_files += 1
+
+    assert checked_files >= 15

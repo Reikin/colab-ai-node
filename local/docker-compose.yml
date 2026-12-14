@@ -1,0 +1,19 @@
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: colab-ai-open-webui
+    ports:
+      - "3000:8080"
+    environment:
+      - ENABLE_OPENAI_API=true
+      - ENABLE_OLLAMA_API=false
+      - OPENAI_API_BASE_URL=${COLAB_OPENAI_BASE_URL:-}
+      - OPENAI_API_KEY=${COLAB_NODE_API_KEY:-}
+      - WEBUI_AUTH=true
+    volumes:
+      - open-webui-data:/app/backend/data
+    restart: unless-stopped
+
+volumes:
+  open-webui-data:
+    name: colab-ai-open-webui-data
