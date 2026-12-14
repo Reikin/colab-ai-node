@@ -1,9 +1,13 @@
 ﻿<#
 .SYNOPSIS
-    透過 google-colab-cli（選配）關閉目前執行中的 Colab 執行階段，避免持續消耗點數。
+    透過原生 google-colab-cli 關閉 Colab 執行階段，避免持續消耗運算單元。
 #>
 [CmdletBinding()]
-param()
+param(
+    [string]$SessionName = "ai-node",
+
+    [switch]$All
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -13,10 +17,16 @@ if (-not $colabCmd) {
     exit 1
 }
 
-Write-Host "==> 正在執行 colab stop 關閉遠端 Colab 執行階段..." -ForegroundColor Yellow
-& colab stop
+if ($All) {
+    Write-Host "==> 正在執行 colab stop --all 關閉所有 Colab 執行階段..." -ForegroundColor Yellow
+    & colab stop --all
+} else {
+    Write-Host "==> 正在執行 colab stop -s $SessionName 關閉 Colab 執行階段..." -ForegroundColor Yellow
+    & colab stop -s $SessionName
+}
+
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "colab stop 執行失敗（exit code: $LASTEXITCODE），請至瀏覽器確認 Colab 執行階段已中斷連線。"
+    Write-Error "colab stop 執行失敗（exit code: $LASTEXITCODE），請執行 colab sessions 或至瀏覽器確認執行階段已中斷連線。"
     exit $LASTEXITCODE
 }
 

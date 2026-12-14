@@ -150,7 +150,27 @@ def test_colab_notebook_structure_and_params() -> None:
         encoding="utf-8"
     )
     assert 'KEEP_ALIVE="${KEEP_ALIVE:-0}"' in bootstrap_sh
+    assert 'ENABLE_TUNNEL="${ENABLE_TUNNEL:-1}"' in bootstrap_sh
     assert bootstrap_sh.count("</dev/null") >= 2
+
+
+def test_colab_cli_ssh_scripts_and_docker_host_gateway() -> None:
+    up_script = (PROJECT_ROOT / "scripts" / "colab_up.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "colab new" in up_script
+    assert "colab ssh" in up_script
+    assert "--proxy-mode" in up_script
+    assert "ENABLE_TUNNEL=0" in up_script
+    assert "colab run" not in up_script.lower() or "不使用 colab run" in up_script
+    # Ensure colab run is never executed as a command
+    assert not re.search(r"&\s*colab\s+run\b", up_script, re.IGNORECASE)
+
+    down_script = (PROJECT_ROOT / "scripts" / "colab_down.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "colab stop -s" in down_script
+    assert "colab stop --all" in down_script
 
 
 def test_local_docker_compose_valid_yaml() -> None:
@@ -160,6 +180,7 @@ def test_local_docker_compose_valid_yaml() -> None:
     assert "open-webui" in compose["services"]
     service = compose["services"]["open-webui"]
     assert "3000:8080" in service["ports"]
+    assert "host.docker.internal:host-gateway" in service.get("extra_hosts", [])
     assert any("open-webui-data" in vol for vol in service["volumes"])
 
 
