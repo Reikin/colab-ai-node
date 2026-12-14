@@ -49,7 +49,8 @@ def run_chat_test(
             {"role": "user", "content": question},
         ],
         "temperature": 0.3,
-        "max_tokens": 256,
+        "max_tokens": 1024,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     resp = client.post(
         f"{base_url}/v1/chat/completions",
@@ -62,7 +63,13 @@ def run_chat_test(
     if not choices:
         raise RuntimeError(f"Unexpected chat response (no choices): {data}")
     message = choices[0].get("message") or {}
-    return str(message.get("content", "")).strip()
+    content = str(message.get("content") or "").strip()
+    if content:
+        return content
+    reasoning = str(message.get("reasoning_content") or "").strip()
+    if reasoning:
+        return f"[reasoning_content]\n{reasoning}"
+    raise RuntimeError(f"Empty chat response content: {data}")
 
 
 def run_image_test(

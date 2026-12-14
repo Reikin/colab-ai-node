@@ -60,6 +60,7 @@ def test_all_profiles_parse_and_load() -> None:
         assert cfg.auth.username == "admin"
         assert cfg.llm.model_hf_repo
         assert cfg.comfyui.checkpoint_filename == "flux1-dev-fp8.safetensors"
+        assert cfg.comfyui.vram_mode == ""
 
     default_cfg = load_config("default", env={})
     assert default_cfg.llm.enabled is True
@@ -221,15 +222,34 @@ def test_smoke_test_script_helpers(tmp_path: Path) -> None:
     )
 
     sample_png = b"\x89PNG\r\n\x1a\nsmoke-test-bytes"
+    captured_chat_payloads: list[dict[str, object]] = []
+    chat_call_count = 0
 
     def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_call_count
         if request.url.path == "/v1/models":
             return httpx.Response(200, json={"data": [{"id": "qwen-test"}]})
         if request.url.path == "/v1/chat/completions":
+            chat_call_count += 1
+            captured_chat_payloads.append(json.loads(request.content.decode("utf-8")))
+            if chat_call_count == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "你好，我是測試節點！"}}]
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
-                    "choices": [{"message": {"content": "你好，我是測試節點！"}}]
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "思考後答案為 391",
+                            }
+                        }
+                    ]
                 },
             )
         if request.url.path == "/v1/images/generations":
@@ -250,6 +270,16 @@ def test_smoke_test_script_helpers(tmp_path: Path) -> None:
             client, "https://demo.trycloudflare.com", headers, "測試問題"
         )
         assert "測試節點" in reply
+        assert captured_chat_payloads[0]["max_tokens"] == 1024
+        assert captured_chat_payloads[0]["chat_template_kwargs"] == {
+            "enable_thinking": False
+        }
+
+        # Fallback to reasoning_content when content is empty
+        fallback_reply = module.run_chat_test(
+            client, "https://demo.trycloudflare.com", headers, "測試推理回退"
+        )
+        assert "391" in fallback_reply
 
         out_file = tmp_path / "test_output.png"
         saved = module.run_image_test(

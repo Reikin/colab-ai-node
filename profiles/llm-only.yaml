@@ -36,7 +36,7 @@ modules:
     manager_repo_url: "https://github.com/ltdrdata/ComfyUI-Manager.git"
     checkpoint_url: "https://huggingface.co/Comfy-Org/flux1-dev/resolve/main/flux1-dev-fp8.safetensors"
     checkpoint_filename: "flux1-dev-fp8.safetensors"
-    vram_mode: "--normalvram"
+    vram_mode: ""
     extra_args: []
     work_dir: "/content/colab-ai-node-runtime/ComfyUI"
     workflows_source_dir: "workflows"

@@ -236,7 +236,14 @@ def test_comfyui_command_and_workflow_sync(tmp_path: Path) -> None:
     cmd = mod.build_command()
     assert "--listen" in cmd and "127.0.0.1" in cmd
     assert "--port" in cmd and "8188" in cmd
-    assert "--normalvram" in cmd
+    assert "--normalvram" not in cmd
+
+    lowvram_mod = ComfyUIModule(
+        ComfyUIModuleConfig(
+            work_dir=str(tmp_path / "ComfyUI"), vram_mode="--lowvram"
+        )
+    )
+    assert "--lowvram" in lowvram_mod.build_command()
 
     copied = mod.sync_workflows()
     copied_names = [p.name for p in copied]

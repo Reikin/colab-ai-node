@@ -71,7 +71,7 @@ class ComfyUIModuleConfig:
         "flux1-dev-fp8.safetensors"
     )
     checkpoint_filename: str = "flux1-dev-fp8.safetensors"
-    vram_mode: str = "--normalvram"
+    vram_mode: str = ""
     extra_args: list[str] = field(default_factory=list)
     work_dir: str = "/content/colab-ai-node-runtime/ComfyUI"
     workflows_source_dir: str = "workflows"
@@ -216,7 +216,7 @@ def load_config(
         checkpoint_filename=str(
             comfyui_raw.get("checkpoint_filename", "flux1-dev-fp8.safetensors")
         ),
-        vram_mode=str(comfyui_raw.get("vram_mode", "--normalvram")),
+        vram_mode=str(comfyui_raw.get("vram_mode", "")).strip(),
         extra_args=[str(arg) for arg in (comfyui_raw.get("extra_args") or [])],
         work_dir=str(
             comfyui_raw.get(

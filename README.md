@@ -33,7 +33,7 @@ Google Colab L4 單卡可用 VRAM 約 **22.5 GB**，無法同時常駐 27B GGUF 
                               +---------------------------+         +---------------------------+
                               | llama-server (:8081)      |         | ComfyUI (:8188)           |
                               | Qwen3.5-27B Abliterated   |         | FLUX.1 Dev FP8 + Manager  |
-                              | Q4_K_M + Q8_0 KV Cache    |         | --normalvram              |
+                              | Q4_K_M + Q8_0 KV Cache    |         | 動態 VRAM 管理            |
                               +---------------------------+         +---------------------------+
 ```
 

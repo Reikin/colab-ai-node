@@ -90,7 +90,7 @@ class ComfyUIModule(BaseModule):
         return copied
 
     def build_command(self) -> list[str]:
-        """Assemble ComfyUI launch command listening on localhost with --normalvram."""
+        """Assemble ComfyUI launch command listening on localhost with optional VRAM flag."""
         cmd = [
             self.resolve_python(),
             "main.py",
@@ -99,8 +99,9 @@ class ComfyUIModule(BaseModule):
             "--port",
             str(self.port),
         ]
-        if self.config.vram_mode:
-            cmd.append(self.config.vram_mode)
+        vram_flag = self.config.vram_mode.strip()
+        if vram_flag:
+            cmd.append(vram_flag)
         if self.config.extra_args:
             cmd.extend(self.config.extra_args)
         return cmd
