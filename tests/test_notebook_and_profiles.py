@@ -139,6 +139,18 @@ def test_colab_notebook_structure_and_params() -> None:
     assert "HF_TOKEN" in combined_code
     assert "https://github.com/Reikin/colab-ai-node.git" in combined_code
     assert "scripts/bootstrap_colab.sh" in combined_code
+    assert "subprocess.Popen" in combined_code
+    assert "flush=True" in combined_code
+    assert 'env["KEEP_ALIVE"] = "0"' in combined_code
+    assert "CalledProcessError" in combined_code
+    assert "llama_server.log" in combined_code
+    assert "comfyui.log" in combined_code
+
+    bootstrap_sh = (PROJECT_ROOT / "scripts" / "bootstrap_colab.sh").read_text(
+        encoding="utf-8"
+    )
+    assert 'KEEP_ALIVE="${KEEP_ALIVE:-0}"' in bootstrap_sh
+    assert bootstrap_sh.count("</dev/null") >= 2
 
 
 def test_local_docker_compose_valid_yaml() -> None:

@@ -9,7 +9,7 @@ export NODE_AUTH_USER="${NODE_AUTH_USER:-admin}"
 export GATEWAY_HOST="${GATEWAY_HOST:-127.0.0.1}"
 export GATEWAY_PORT="${GATEWAY_PORT:-8000}"
 export NODE_AUTO_START="${NODE_AUTO_START:-1}"
-KEEP_ALIVE="${KEEP_ALIVE:-1}"
+KEEP_ALIVE="${KEEP_ALIVE:-0}"
 
 GATEWAY_LOG="/tmp/colab_gateway.log"
 TUNNEL_LOG="/tmp/cloudflared.log"
@@ -48,7 +48,7 @@ nohup python3 -m uvicorn colab_node.gateway:app \
   --host "${GATEWAY_HOST}" \
   --port "${GATEWAY_PORT}" \
   --log-level info \
-  > "${GATEWAY_LOG}" 2>&1 &
+  </dev/null > "${GATEWAY_LOG}" 2>&1 &
 GATEWAY_PID=$!
 
 HEALTH_OK=0
@@ -74,7 +74,7 @@ fi
 echo "==> [4/4] 啟動 Cloudflare Quick Tunnel..."
 : > "${TUNNEL_LOG}"
 nohup cloudflared tunnel --no-autoupdate --url "http://${GATEWAY_HOST}:${GATEWAY_PORT}" \
-  > "${TUNNEL_LOG}" 2>&1 &
+  </dev/null > "${TUNNEL_LOG}" 2>&1 &
 TUNNEL_PID=$!
 
 TUNNEL_URL=""
