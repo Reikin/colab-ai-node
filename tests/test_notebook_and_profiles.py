@@ -166,6 +166,29 @@ def test_colab_cli_ssh_scripts_and_docker_host_gateway() -> None:
     # Ensure colab run is never executed as a command
     assert not re.search(r"&\s*colab\s+run\b", up_script, re.IGNORECASE)
 
+    # Google Colab SSH rejects ssh-rsa; only auto-detect ed25519/ecdsa
+    assert '"id_ed25519.pub"' in up_script
+    assert '"id_ecdsa.pub"' in up_script
+    assert '"id_rsa.pub"' not in up_script
+    assert "ssh-keygen -t ed25519" in up_script
+
+    # Verify session pattern matches bracketed `[ai-node]` and bare `ai-node`, not `[ai-node-2]`
+    assert r'(?m)(?:^|[\s\[])' in up_script
+    assert r'(?:[\s\]]|$)' in up_script
+    session_regex = re.compile(
+        r"(?m)(?:^|[\s\[])" + re.escape("ai-node") + r"(?:[\s\]]|$)"
+    )
+    assert session_regex.search(
+        "[ai-node] gpu-l4-s-abc123 | Hardware: L4 | Status: active"
+    )
+    assert session_regex.search("ai-node gpu-l4-s-abc123")
+    assert (
+        session_regex.search(
+            "[ai-node-2] gpu-l4-s-abc123 | Hardware: L4 | Status: active"
+        )
+        is None
+    )
+
     down_script = (PROJECT_ROOT / "scripts" / "colab_down.ps1").read_text(
         encoding="utf-8"
     )

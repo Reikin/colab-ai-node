@@ -50,7 +50,7 @@ Google Colab L4 單卡可用 VRAM 約 **22.5 GB**，無法同時常駐 27B GGUF 
    uv tool install google-colab-cli
    colab login
    ```
-2. 確認本機已有 SSH 金鑰（預設自動偵測 `~/.ssh/id_ed25519.pub`、`id_ecdsa.pub`、`id_rsa.pub`；若尚未建立，請執行 `ssh-keygen -t ed25519`）。
+2. 確認本機已有相容的 SSH 金鑰（預設自動偵測 `~/.ssh/id_ed25519.pub`、`id_ecdsa.pub`；Google Colab SSH 不接受 `ssh-rsa`，若尚未建立請執行 `ssh-keygen -t ed25519`）。
 
 #### 一鍵啟動 L4 節點並建立本機 Port Forwarding
 ```powershell

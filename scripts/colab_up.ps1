@@ -57,7 +57,7 @@ function Resolve-SshPublicKey {
     }
 
     $sshDir = Join-Path -Path $HOME -ChildPath ".ssh"
-    $candidates = @("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub")
+    $candidates = @("id_ed25519.pub", "id_ecdsa.pub")
     foreach ($name in $candidates) {
         $fullPath = Join-Path -Path $sshDir -ChildPath $name
         if (Test-Path -Path $fullPath) {
@@ -66,8 +66,8 @@ function Resolve-SshPublicKey {
     }
 
     throw @"
-在 $sshDir 找不到預設 SSH 公鑰（id_ed25519.pub / id_ecdsa.pub / id_rsa.pub）。
-請先執行以下指令建立一組 SSH 金鑰，或透過 -IdentityFile 指定公鑰路徑：
+在 $sshDir 找不到相容的 SSH 公鑰（Google Colab SSH 僅接受 ed25519 或 ecdsa，不接受 ssh-rsa）。
+請先執行以下指令建立一組 ed25519 金鑰，或透過 -IdentityFile 指定公鑰路徑：
   ssh-keygen -t ed25519
 "@
 }
@@ -110,7 +110,7 @@ if ([string]::IsNullOrWhiteSpace($HfToken) -and -not [string]::IsNullOrWhiteSpac
 # 3. 檢查 colab sessions，若尚無指定 session 則以 colab new 建立（不使用 colab run 以免跑完即釋放 VM）
 Write-Host "==> [1/3] 檢查 Colab Session '$SessionName'..." -ForegroundColor Cyan
 $sessionsOutput = (& colab sessions 2>&1 | Out-String)
-$sessionPattern = "(?m)(?:^|\s)" + [regex]::Escape($SessionName) + "(?:\s|$)"
+$sessionPattern = "(?m)(?:^|[\s\[])" + [regex]::Escape($SessionName) + "(?:[\s\]]|$)"
 $sessionExists = ($LASTEXITCODE -eq 0) -and ($sessionsOutput -match $sessionPattern)
 
 if (-not $sessionExists) {
