@@ -1,5 +1,5 @@
 name: default
-description: "雙模組 Auto-Swap：Qwen3.5-27B Abliterated (LLM) + ComfyUI FLUX.1 Dev FP8 (生圖)"
+description: "雙模組 Auto-Swap：Qwen3-30B-A3B MoE Abliterated (llama-server) + ComfyUI FLUX.1 Dev FP8 (生圖)"
 initial_module: llm
 
 gateway:
@@ -16,13 +16,14 @@ modules:
     backend: "llama_server"
     host: "127.0.0.1"
     port: 8081
-    model_hf_repo: "mradermacher/Huihui-Qwen3.5-27B-abliterated-i1-GGUF:Q4_K_M"
+    model_hf_repo: "mradermacher/Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M"
     model_path: ""
     context_size: 16384
     n_gpu_layers: 99
     flash_attention: "on"
     cache_type_k: "q8_0"
     cache_type_v: "q8_0"
+    warmup_enabled: true
     extra_args: []
     work_dir: "/content/colab-ai-node-runtime/llama"
     startup_timeout_seconds: 300

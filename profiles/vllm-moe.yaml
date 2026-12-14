@@ -1,0 +1,52 @@
+name: vllm-moe
+description: "高吞吐雙模組熱切換：Qwen3-30B-A3B AWQ 4-bit (vLLM + FP8 KV + Sleep Mode) + ComfyUI FLUX.1 Dev FP8 (生圖)"
+initial_module: llm
+
+gateway:
+  host: "127.0.0.1"
+  port: 8000
+  proxy_timeout_seconds: 600
+
+auth:
+  username: "admin"
+
+modules:
+  llm:
+    enabled: true
+    backend: "vllm"
+    host: "127.0.0.1"
+    port: 8081
+    model_hf_repo: "cyankiwi/Qwen3-30B-A3B-Instruct-2507-AWQ-4bit"
+    model_path: ""
+    context_size: 16384
+    # 雙模組切換預留顯存緩衝；若 comfyui.enabled=false（純 LLM）可透過 VLLM_GPU_MEMORY_UTILIZATION=0.92 覆寫
+    gpu_memory_utilization: 0.88
+    kv_cache_dtype: "fp8"
+    enable_prefix_caching: true
+    enable_sleep_mode: true
+    enable_speculative: true
+    speculative_config:
+      method: "ngram"
+      num_speculative_tokens: 4
+      prompt_lookup_max: 4
+    warmup_enabled: true
+    extra_args: []
+    work_dir: "/content/colab-ai-node-runtime/vllm"
+    venv_dir: "/content/colab-ai-node-runtime/vllm-venv"
+    startup_timeout_seconds: 600
+    stop_timeout_seconds: 20
+
+  comfyui:
+    enabled: true
+    host: "127.0.0.1"
+    port: 8188
+    repo_url: "https://github.com/comfyanonymous/ComfyUI.git"
+    manager_repo_url: "https://github.com/ltdrdata/ComfyUI-Manager.git"
+    checkpoint_url: "https://huggingface.co/Comfy-Org/flux1-dev/resolve/main/flux1-dev-fp8.safetensors"
+    checkpoint_filename: "flux1-dev-fp8.safetensors"
+    vram_mode: ""
+    extra_args: []
+    work_dir: "/content/colab-ai-node-runtime/ComfyUI"
+    workflows_source_dir: "workflows"
+    startup_timeout_seconds: 240
+    stop_timeout_seconds: 20

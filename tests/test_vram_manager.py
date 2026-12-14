@@ -204,7 +204,10 @@ def test_llama_command_and_cuda_asset_selection() -> None:
     cmd = llm.build_command(binary_path="/opt/llama/llama-server")
     assert cmd[0] == "/opt/llama/llama-server"
     assert "-hf" in cmd
-    assert "mradermacher/Huihui-Qwen3.5-27B-abliterated-i1-GGUF:Q4_K_M" in cmd
+    assert (
+        "mradermacher/Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M"
+        in cmd
+    )
     assert "-fa" in cmd and "on" in cmd
     assert "-ctk" in cmd and "q8_0" in cmd
     assert "-ctv" in cmd and "q8_0" in cmd
@@ -412,3 +415,144 @@ async def test_llama_install_downloads_binary_and_cudart_and_collects_so_dirs(
     lib_dirs = collect_library_dirs(binary, work_dir)
     assert str(binary.parent) in lib_dirs
     assert str(work_dir / "release" / "cudart" / "lib") in lib_dirs
+
+
+class SleepableMockModule(BaseModule):
+    """Mock GPU module supporting suspend/resume/warm_up lifecycle hooks."""
+
+    def __init__(
+        self,
+        name: str,
+        port: int,
+        events: list[str],
+        *,
+        fail_suspend: bool = False,
+        fail_resume: bool = False,
+        fail_warmup: bool = False,
+    ) -> None:
+        self.name = name
+        self.port = port
+        self.enabled = True
+        self.startup_timeout_seconds = 5.0
+        self.stop_timeout_seconds = 5.0
+        self._events = events
+        self._running = False
+        self._suspended = False
+        self._fail_suspend = fail_suspend
+        self._fail_resume = fail_resume
+        self._fail_warmup = fail_warmup
+
+    @property
+    def is_suspended(self) -> bool:
+        return self._suspended
+
+    async def install(self) -> None:
+        return None
+
+    async def start(self) -> None:
+        self._events.append(f"start:{self.name}")
+        self._running = True
+        self._suspended = False
+
+    async def stop(self) -> None:
+        self._events.append(f"stop:{self.name}")
+        self._running = False
+        self._suspended = False
+
+    async def suspend(self) -> None:
+        self._events.append(f"suspend:{self.name}")
+        if self._fail_suspend:
+            raise RuntimeError("sleep failed")
+        if self._running:
+            self._suspended = True
+
+    async def resume(self) -> None:
+        self._events.append(f"resume:{self.name}")
+        if self._fail_resume:
+            raise RuntimeError("wake_up failed")
+        self._suspended = False
+        self._running = True
+
+    async def warm_up(self) -> None:
+        self._events.append(f"warm_up:{self.name}")
+        if self._fail_warmup:
+            raise RuntimeError("warm_up timed out")
+
+    async def is_healthy(self) -> bool:
+        return self._running and not self._suspended
+
+
+async def test_vram_manager_hot_swap_uses_suspend_resume_and_none_calls_stop() -> None:
+    events: list[str] = []
+    llm = SleepableMockModule("llm", 8081, events)
+    comfy = SleepableMockModule("comfyui", 8188, events)
+    manager = VRAMManager(
+        modules={"llm": llm, "comfyui": comfy}, health_poll_interval=0.01
+    )
+
+    # 1. Start LLM
+    await manager.switch_to("llm")
+    assert manager.active_module == "llm"
+    assert "start:llm" in events
+    assert "warm_up:llm" in events
+
+    # 2. Switch llm -> comfyui: LLM is suspended (not stopped)
+    events.clear()
+    status = await manager.switch_to("comfyui")
+    assert manager.active_module == "comfyui"
+    assert llm.is_suspended is True
+    assert status["modules"]["llm"]["suspended"] is True
+    assert status["modules"]["llm"]["healthy"] is False
+    assert "suspend:llm" in events
+    assert "stop:llm" not in events
+    assert "start:comfyui" in events
+    assert "warm_up:comfyui" in events
+
+    # 3. Switch comfyui -> llm: LLM is resumed (not restarted)
+    events.clear()
+    status = await manager.switch_to("llm")
+    assert manager.active_module == "llm"
+    assert llm.is_suspended is False
+    assert status["modules"]["llm"]["suspended"] is False
+    assert status["modules"]["llm"]["healthy"] is True
+    assert "suspend:comfyui" in events
+    assert "resume:llm" in events
+    assert "start:llm" not in events
+    assert "warm_up:llm" in events
+
+    # 4. Switch to 'none': calls stop() on all modules (including suspended ones)
+    events.clear()
+    status = await manager.switch_to("none")
+    assert status["active_module"] is None
+    assert "stop:llm" in events
+    assert "stop:comfyui" in events
+    assert llm.is_suspended is False
+    assert comfy.is_suspended is False
+
+
+async def test_vram_manager_fallbacks_for_suspend_resume_and_warmup_errors() -> None:
+    events: list[str] = []
+    llm = SleepableMockModule("llm", 8081, events, fail_suspend=True, fail_warmup=True)
+    comfy = SleepableMockModule("comfyui", 8188, events, fail_resume=True)
+    manager = VRAMManager(
+        modules={"llm": llm, "comfyui": comfy}, health_poll_interval=0.01
+    )
+
+    # warm_up failure does not block switch_to("llm")
+    await manager.switch_to("llm")
+    assert manager.active_module == "llm"
+    assert "warm_up:llm" in events
+
+    # suspend failure on llm falls back to stop() before starting comfyui
+    events.clear()
+    await manager.switch_to("comfyui")
+    assert manager.active_module == "comfyui"
+    assert events.index("suspend:llm") < events.index("stop:llm") < events.index("start:comfyui")
+
+    # Simulate comfyui suspended, then fail_resume triggers stop() + start() fallback
+    await manager.switch_to("llm")
+    assert comfy.is_suspended is True
+    events.clear()
+    await manager.switch_to("comfyui")
+    assert manager.active_module == "comfyui"
+    assert events.index("resume:comfyui") < events.index("stop:comfyui") < events.index("start:comfyui")

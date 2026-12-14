@@ -15,7 +15,13 @@ import yaml
 from colab_node.config import PROJECT_ROOT, load_config
 
 
-EXPECTED_PROFILES = ["default.yaml", "llm-only.yaml", "comfyui-only.yaml"]
+EXPECTED_PROFILES = [
+    "default.yaml",
+    "llm-only.yaml",
+    "comfyui-only.yaml",
+    "vllm-moe.yaml",
+    "llama-dense27b.yaml",
+]
 
 SECRET_PATTERNS = [
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
@@ -64,17 +70,50 @@ def test_all_profiles_parse_and_load() -> None:
 
     default_cfg = load_config("default", env={})
     assert default_cfg.llm.enabled is True
+    assert default_cfg.llm.backend == "llama_server"
+    assert (
+        default_cfg.llm.model_hf_repo
+        == "mradermacher/Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M"
+    )
     assert default_cfg.comfyui.enabled is True
     assert default_cfg.auth.api_key_generated is True
     assert len(default_cfg.auth.api_key) >= 24
 
     llm_cfg = load_config("llm-only", env={"NODE_API_KEY": "k"})
     assert llm_cfg.llm.enabled is True
+    assert llm_cfg.llm.backend == "llama_server"
+    assert (
+        llm_cfg.llm.model_hf_repo
+        == "mradermacher/Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M"
+    )
     assert llm_cfg.comfyui.enabled is False
 
     comfy_cfg = load_config("comfyui-only", env={"NODE_API_KEY": "k"})
     assert comfy_cfg.llm.enabled is False
     assert comfy_cfg.comfyui.enabled is True
+
+    dense_cfg = load_config("llama-dense27b", env={"NODE_API_KEY": "k"})
+    assert dense_cfg.llm.enabled is True
+    assert dense_cfg.llm.backend == "llama_server"
+    assert (
+        dense_cfg.llm.model_hf_repo
+        == "mradermacher/Huihui-Qwen3.5-27B-abliterated-i1-GGUF:Q4_K_M"
+    )
+    assert dense_cfg.comfyui.enabled is True
+
+    vllm_cfg = load_config("vllm-moe", env={"NODE_API_KEY": "k"})
+    assert vllm_cfg.llm.enabled is True
+    assert vllm_cfg.llm.backend == "vllm"
+    assert (
+        vllm_cfg.llm.model_hf_repo
+        == "cyankiwi/Qwen3-30B-A3B-Instruct-2507-AWQ-4bit"
+    )
+    assert vllm_cfg.llm.gpu_memory_utilization == 0.88
+    assert vllm_cfg.llm.kv_cache_dtype == "fp8"
+    assert vllm_cfg.llm.enable_prefix_caching is True
+    assert vllm_cfg.llm.enable_sleep_mode is True
+    assert vllm_cfg.llm.enable_speculative is True
+    assert vllm_cfg.comfyui.enabled is True
 
 
 def test_workflows_are_valid_comfyui_json() -> None:
@@ -136,6 +175,8 @@ def test_colab_notebook_structure_and_params() -> None:
         if cell.get("cell_type") == "code"
     )
     assert "PROFILE" in combined_code and "#@param" in combined_code
+    for profile_option in ("default", "llm-only", "comfyui-only", "vllm-moe", "llama-dense27b"):
+        assert f'"{profile_option}"' in combined_code
     assert "AUTH_PASSWORD" in combined_code
     assert "HF_TOKEN" in combined_code
     assert "https://github.com/Reikin/colab-ai-node.git" in combined_code
@@ -145,6 +186,7 @@ def test_colab_notebook_structure_and_params() -> None:
     assert 'env["KEEP_ALIVE"] = "0"' in combined_code
     assert "CalledProcessError" in combined_code
     assert "llama_server.log" in combined_code
+    assert "vllm_server.log" in combined_code
     assert "comfyui.log" in combined_code
 
     bootstrap_sh = (PROJECT_ROOT / "scripts" / "bootstrap_colab.sh").read_text(
@@ -152,6 +194,11 @@ def test_colab_notebook_structure_and_params() -> None:
     )
     assert 'KEEP_ALIVE="${KEEP_ALIVE:-0}"' in bootstrap_sh
     assert 'ENABLE_TUNNEL="${ENABLE_TUNNEL:-1}"' in bootstrap_sh
+    assert "HF_HUB_ENABLE_HF_TRANSFER" in bootstrap_sh
+    assert "PYTORCH_CUDA_ALLOC_CONF" in bootstrap_sh
+    assert "VLLM_USE_V1" in bootstrap_sh
+    assert "pip install" in bootstrap_sh and "hf_transfer" in bootstrap_sh
+    assert not re.search(r"pip\s+install[^\n]*\bvllm\b", bootstrap_sh)
     assert bootstrap_sh.count("</dev/null") >= 2
 
 
@@ -163,6 +210,8 @@ def test_colab_cli_ssh_scripts_and_docker_host_gateway() -> None:
     assert "colab ssh" in up_script
     assert "--proxy-mode" in up_script
     assert "ENABLE_TUNNEL=0" in up_script
+    for profile_option in ("default", "llm-only", "comfyui-only", "vllm-moe", "llama-dense27b"):
+        assert f'"{profile_option}"' in up_script
     assert "colab run" not in up_script.lower() or "不使用 colab run" in up_script
     # Ensure colab run is never executed as a command
     assert not re.search(r"&\s*colab\s+run\b", up_script, re.IGNORECASE)
@@ -233,25 +282,31 @@ def test_smoke_test_script_helpers(tmp_path: Path) -> None:
             chat_call_count += 1
             captured_chat_payloads.append(json.loads(request.content.decode("utf-8")))
             if chat_call_count == 1:
+                # Streaming SSE with explicit usage.completion_tokens
+                sse_body = (
+                    'data: {"choices":[{"delta":{"content":"你好，"}}]}\n\n'
+                    'data: {"choices":[{"delta":{"content":"我是測試節點！"}}]}\n\n'
+                    'data: {"choices":[],"usage":{"completion_tokens":40}}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode("utf-8")
                 return httpx.Response(
                     200,
-                    json={
-                        "choices": [{"message": {"content": "你好，我是測試節點！"}}]
-                    },
+                    headers={"Content-Type": "text/event-stream"},
+                    content=sse_body,
                 )
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {
-                            "message": {
-                                "content": "",
-                                "reasoning_content": "思考後答案為 391",
-                            }
-                        }
-                    ]
-                },
-            )
+            if chat_call_count == 2:
+                # Streaming SSE with reasoning_content only and no usage (estimated by chunks)
+                sse_body = (
+                    'data: {"choices":[{"delta":{"reasoning_content":"思考後"}}]}\n\n'
+                    'data: {"choices":[{"delta":{"reasoning_content":"答案為 391"}}]}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode("utf-8")
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/event-stream"},
+                    content=sse_body,
+                )
+            return httpx.Response(404)
         if request.url.path == "/v1/images/generations":
             return httpx.Response(
                 200,
@@ -266,20 +321,47 @@ def test_smoke_test_script_helpers(tmp_path: Path) -> None:
 
     with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
         headers = {"Authorization": "Bearer dummy"}
-        reply = module.run_chat_test(
-            client, "https://demo.trycloudflare.com", headers, "測試問題"
+        # Deterministic clock: start=10.0, first_token=10.25 (TTFT=250ms), end=11.05 (gen=0.8s, 40 tok -> 50 tok/s)
+        clock_ticks = iter([10.0, 10.25, 11.05])
+        result = module.run_chat_test(
+            client,
+            "https://demo.trycloudflare.com",
+            headers,
+            "測試問題",
+            clock=lambda: next(clock_ticks),
         )
-        assert "測試節點" in reply
+        assert "測試節點" in result.text
+        assert abs(result.ttft_ms - 250.0) < 1e-6
+        assert abs(result.generation_seconds - 0.8) < 1e-6
+        assert result.output_tokens == 40
+        assert result.tokens_estimated is False
+        assert abs(result.tokens_per_second - 50.0) < 1e-6
+        metrics_str = result.format_metrics()
+        assert "250.0 ms" in metrics_str
+        assert "50.00 tokens/sec" in metrics_str
+        assert captured_chat_payloads[0]["stream"] is True
+        assert captured_chat_payloads[0]["stream_options"] == {"include_usage": True}
         assert captured_chat_payloads[0]["max_tokens"] == 1024
         assert captured_chat_payloads[0]["chat_template_kwargs"] == {
             "enable_thinking": False
         }
 
-        # Fallback to reasoning_content when content is empty
-        fallback_reply = module.run_chat_test(
-            client, "https://demo.trycloudflare.com", headers, "測試推理回退"
+        # Fallback to reasoning_content when content is empty + estimated token count
+        clock_ticks_2 = iter([20.0, 20.1, 20.6])
+        fallback_result = module.run_chat_test(
+            client,
+            "https://demo.trycloudflare.com",
+            headers,
+            "測試推理回退",
+            clock=lambda: next(clock_ticks_2),
         )
-        assert "391" in fallback_reply
+        assert "391" in fallback_result.text
+        assert fallback_result.text.startswith("[reasoning_content]")
+        assert fallback_result.output_tokens == 2
+        assert fallback_result.tokens_estimated is True
+        assert abs(fallback_result.ttft_ms - 100.0) < 1e-6
+        assert abs(fallback_result.tokens_per_second - 4.0) < 1e-6
+        assert "估算" in fallback_result.format_metrics()
 
         out_file = tmp_path / "test_output.png"
         saved = module.run_image_test(

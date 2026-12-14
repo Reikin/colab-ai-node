@@ -9,6 +9,9 @@ export NODE_AUTH_USER="${NODE_AUTH_USER:-admin}"
 export GATEWAY_HOST="${GATEWAY_HOST:-127.0.0.1}"
 export GATEWAY_PORT="${GATEWAY_PORT:-8000}"
 export NODE_AUTO_START="${NODE_AUTO_START:-1}"
+export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export VLLM_USE_V1="${VLLM_USE_V1:-1}"
 ENABLE_TUNNEL="${ENABLE_TUNNEL:-1}"
 KEEP_ALIVE="${KEEP_ALIVE:-0}"
 
@@ -33,8 +36,14 @@ echo "==> [1/${TOTAL_STEPS}] 安裝 Gateway Python 套件..."
 cd "${REPO_DIR}"
 if command -v uv >/dev/null 2>&1; then
   uv pip install --system --python "$(command -v python3)" -q -e .
+  if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then
+    uv pip install --system --python "$(command -v python3)" -q hf_transfer || true
+  fi
 else
   python3 -m pip install -q -e .
+  if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then
+    python3 -m pip install -q hf_transfer || true
+  fi
 fi
 
 if [[ "${ENABLE_TUNNEL}" == "1" ]]; then

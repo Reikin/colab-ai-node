@@ -133,8 +133,34 @@ class VRAMManager:
                 )
             await asyncio.sleep(self._health_poll_interval)
 
+    async def _suspend_module_with_fallback(self, module: BaseModule) -> None:
+        """Suspend module to free VRAM, falling back to stop() on any error."""
+        try:
+            await module.suspend()
+        except Exception as exc:
+            logger.warning(
+                "Failed to suspend module '%s' (%s); falling back to stop().",
+                module.name,
+                exc,
+            )
+            await module.stop()
+
+    async def _release_other_modules_locked(self, target: str) -> None:
+        """Release GPU VRAM held by any module other than target."""
+        if self._active_module and self._active_module != target:
+            active = self._modules.get(self._active_module)
+            if active is not None:
+                await self._suspend_module_with_fallback(active)
+
+        for name, module in self._modules.items():
+            if name == target or name == self._active_module:
+                continue
+            if not module.enabled or module.is_suspended:
+                continue
+            await self._suspend_module_with_fallback(module)
+
     async def switch_to(self, target: str) -> dict[str, Any]:
-        """Atomically stop any active module and start the target module (or 'none')."""
+        """Atomically suspend/stop any active module and activate the target (or 'none')."""
         normalized = target.strip().lower()
         if normalized not in {"none", *self._modules.keys()}:
             raise ValueError(f"Unknown module: {target}")
@@ -163,14 +189,46 @@ class VRAMManager:
             self._switching_to = normalized
             self._last_error = None
             try:
-                await self._stop_all_locked(exclude=None)
+                was_active_target = self._active_module == normalized
+                await self._release_other_modules_locked(target=normalized)
                 self._active_module = None
 
-                logger.info("Starting target GPU module: %s", normalized)
-                await target_module.start()
+                if target_module.is_suspended:
+                    logger.info("Resuming suspended GPU module: %s", normalized)
+                    try:
+                        await target_module.resume()
+                    except Exception as resume_exc:
+                        logger.warning(
+                            "Failed to resume module '%s' (%s); falling back to stop() + start().",
+                            normalized,
+                            resume_exc,
+                        )
+                        try:
+                            await target_module.stop()
+                        except Exception:
+                            logger.exception(
+                                "Error stopping module '%s' during resume fallback",
+                                normalized,
+                            )
+                        await target_module.start()
+                else:
+                    if was_active_target:
+                        await target_module.stop()
+                    logger.info("Starting target GPU module: %s", normalized)
+                    await target_module.start()
+
                 await self._wait_for_healthy(target_module)
                 self._active_module = normalized
                 logger.info("Module '%s' is active and healthy.", normalized)
+
+                try:
+                    await target_module.warm_up()
+                except Exception as warmup_exc:
+                    logger.warning(
+                        "Warm-up failed for module '%s' (continuing anyway): %s",
+                        normalized,
+                        warmup_exc,
+                    )
             except Exception as exc:
                 self._last_error = str(exc)
                 logger.exception("Failed to switch to module '%s'", normalized)

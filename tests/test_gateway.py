@@ -16,8 +16,14 @@ import websockets
 
 # 3. Local Application / Library
 from colab_node.config import load_config
-from colab_node.gateway import _filter_request_headers, create_app
+from colab_node.gateway import (
+    _filter_request_headers,
+    build_default_vram_manager,
+    create_app,
+)
 from colab_node.modules.base import BaseModule
+from colab_node.modules.llm_llama import LlamaServerModule
+from colab_node.modules.llm_vllm import VllmServerModule
 from colab_node.vram_manager import VRAMManager
 
 
@@ -620,3 +626,94 @@ def test_comfyui_http_proxy_rewrites_origin_and_referer_headers() -> None:
     finally:
         comfy_server.shutdown()
         comfy_server.server_close()
+
+
+def test_build_default_vram_manager_and_config_env_overrides() -> None:
+    llama_cfg = load_config("default", env={"NODE_API_KEY": TEST_KEY})
+    llama_mgr = build_default_vram_manager(llama_cfg)
+    assert isinstance(llama_mgr.get_module("llm"), LlamaServerModule)
+
+    vllm_cfg = load_config("vllm-moe", env={"NODE_API_KEY": TEST_KEY})
+    vllm_mgr = build_default_vram_manager(vllm_cfg)
+    assert isinstance(vllm_mgr.get_module("llm"), VllmServerModule)
+
+    overridden_cfg = load_config(
+        "default",
+        env={
+            "NODE_API_KEY": TEST_KEY,
+            "NODE_LLM_BACKEND": "vllm",
+            "NODE_LLM_MODEL": "custom/test-moe-awq",
+            "VLLM_GPU_MEMORY_UTILIZATION": "0.92",
+            "VLLM_KV_CACHE_DTYPE": "auto",
+            "ENABLE_SPECULATIVE": "0",
+            "NODE_LLM_WARMUP": "0",
+        },
+    )
+    assert overridden_cfg.llm.backend == "vllm"
+    assert overridden_cfg.llm.model_hf_repo == "custom/test-moe-awq"
+    assert overridden_cfg.llm.gpu_memory_utilization == 0.92
+    assert overridden_cfg.llm.kv_cache_dtype == "auto"
+    assert overridden_cfg.llm.enable_speculative is False
+    assert overridden_cfg.llm.warmup_enabled is False
+    assert isinstance(
+        build_default_vram_manager(overridden_cfg).get_module("llm"),
+        VllmServerModule,
+    )
+
+    bad_cfg = load_config(
+        "default",
+        env={"NODE_API_KEY": TEST_KEY, "NODE_LLM_BACKEND": "unknown_engine"},
+    )
+    with pytest.raises(ValueError, match="Unsupported LLM backend"):
+        build_default_vram_manager(bad_cfg)
+
+
+def test_admin_displays_llm_backend_and_suspended_state() -> None:
+    class SuspendedMockModule(UpstreamMockModule):
+        def __init__(self, name: str, port: int) -> None:
+            super().__init__(name, port)
+            self._suspended = False
+
+        @property
+        def is_suspended(self) -> bool:
+            return self._suspended
+
+        async def suspend(self) -> None:
+            self._suspended = True
+
+        async def resume(self) -> None:
+            self._suspended = False
+            self.running = True
+
+        async def is_healthy(self) -> bool:
+            return self.running and not self._suspended
+
+    cfg = load_config(
+        "vllm-moe", env={"NODE_AUTH_USER": TEST_USER, "NODE_API_KEY": TEST_KEY}
+    )
+    manager = VRAMManager(
+        modules={
+            "llm": SuspendedMockModule("llm", 18081),
+            "comfyui": UpstreamMockModule("comfyui", 18188),
+        },
+        health_poll_interval=0.01,
+    )
+    app = create_app(config=cfg, vram_manager=manager, auto_start=False)
+
+    with TestClient(app) as client:
+        admin_html = client.get("/admin", headers=_auth_headers())
+        assert admin_html.status_code == 200
+        assert "vllm" in admin_html.text
+        assert "suspended" in admin_html.text
+
+        client.post("/admin/switch/llm", headers=_auth_headers())
+        client.post("/admin/switch/comfyui", headers=_auth_headers())
+
+        status_resp = client.get("/admin/status", headers=_auth_headers())
+        assert status_resp.status_code == 200
+        payload = status_resp.json()
+        assert payload["llm_backend"] == "vllm"
+        assert payload["modules"]["llm"]["suspended"] is True
+        assert payload["modules"]["llm"]["healthy"] is False
+        assert payload["modules"]["comfyui"]["suspended"] is False
+        assert payload["modules"]["comfyui"]["healthy"] is True

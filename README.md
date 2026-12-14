@@ -2,7 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Reikin/colab-ai-node/blob/main/notebooks/colab_ai_node.ipynb)
 
-模組化 **Google Colab L4 AI 節點**：單卡整合 **Qwen3.5-27B Abliterated（`llama-server`）** 與 **ComfyUI 完整介面（FLUX.1 Dev FP8 + ComfyUI-Manager）**，透過統一 **FastAPI Gateway** 進行 **VRAM 互斥自動切換**，支援 **本機 `colab ssh` Port Forwarding（推薦，零公網暴露、固定 `localhost:8000`）** 與 **Cloudflare Quick Tunnel（備援）** 兩種安全連線模式，並搭配本機 Windows Docker **Open WebUI** 持久化對話紀錄與長期記憶。
+模組化 **Google Colab L4 AI 節點**：單卡整合 **Qwen3-30B-A3B MoE（支援 `llama-server` 與獨立虛擬環境 `vLLM` 雙軌）** 與 **ComfyUI 完整介面（FLUX.1 Dev FP8 + ComfyUI-Manager）**，透過統一 **FastAPI Gateway** 進行 **VRAM 互斥／Sleep Mode 熱切換**，支援 **本機 `colab ssh` Port Forwarding（推薦，零公網暴露、固定 `localhost:8000`）** 與 **Cloudflare Quick Tunnel（備援）** 兩種安全連線模式，並搭配本機 Windows Docker **Open WebUI** 持久化對話紀錄與長期記憶。
 
 ---
 
@@ -170,8 +170,10 @@ uv run python scripts/smoke_test.py \
 ## Profile 設定與模組擴充
 
 設定檔位於 `profiles/`：
-- [`profiles/default.yaml`](profiles/default.yaml)：雙模組 Auto-Swap（LLM + ComfyUI）
-- [`profiles/llm-only.yaml`](profiles/llm-only.yaml)：僅啟用 `llama-server`
+- [`profiles/default.yaml`](profiles/default.yaml)：雙模組 Auto-Swap（`llama-server` 搭配 `Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M` + ComfyUI）
+- [`profiles/llm-only.yaml`](profiles/llm-only.yaml)：僅啟用 `llama-server`（Qwen3-30B-A3B MoE）
+- [`profiles/vllm-moe.yaml`](profiles/vllm-moe.yaml)：高吞吐雙模組熱切換（獨立 venv `vLLM` + `Qwen3-30B-A3B-Instruct-2507-AWQ-4bit` + FP8 KV Cache + Sleep Mode + N-gram Speculative + ComfyUI）
+- [`profiles/llama-dense27b.yaml`](profiles/llama-dense27b.yaml)：回退版 Dense 27B（`llama-server` 搭配 `Huihui-Qwen3.5-27B-abliterated-i1-GGUF:Q4_K_M` + ComfyUI）
 - [`profiles/comfyui-only.yaml`](profiles/comfyui-only.yaml)：僅啟用 ComfyUI
 
 未來擴充 TTS、STT、Video 等重型 GPU 模組時，只需繼承 [`colab_node/modules/base.py`](colab_node/modules/base.py) 的 `BaseModule` 並實作 `install()`、`start()`、`stop()`、`is_healthy()`，註冊進 `VRAMManager` 即可納入單卡互斥排程。

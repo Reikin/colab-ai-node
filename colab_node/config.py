@@ -14,6 +14,18 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILES_DIR = PROJECT_ROOT / "profiles"
 
+DEFAULT_LLM_MODEL_HF_REPO = (
+    "mradermacher/Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M"
+)
+
+
+def _default_speculative_config() -> dict[str, Any]:
+    return {
+        "method": "ngram",
+        "num_speculative_tokens": 4,
+        "prompt_lookup_max": 4,
+    }
+
 
 @dataclass
 class GatewayConfig:
@@ -35,21 +47,29 @@ class AuthConfig:
 
 @dataclass
 class LLMModuleConfig:
-    """Configuration for llama-server LLM module."""
+    """Configuration for LLM inference module (llama-server or vLLM)."""
 
     enabled: bool = True
     backend: str = "llama_server"
     host: str = "127.0.0.1"
     port: int = 8081
-    model_hf_repo: str = (
-        "mradermacher/Huihui-Qwen3.5-27B-abliterated-i1-GGUF:Q4_K_M"
-    )
+    model_hf_repo: str = DEFAULT_LLM_MODEL_HF_REPO
     model_path: str = ""
     context_size: int = 16384
     n_gpu_layers: int = 99
     flash_attention: str = "on"
     cache_type_k: str = "q8_0"
     cache_type_v: str = "q8_0"
+    gpu_memory_utilization: float = 0.88
+    kv_cache_dtype: str = "fp8"
+    enable_prefix_caching: bool = True
+    enable_sleep_mode: bool = True
+    enable_speculative: bool = True
+    speculative_config: dict[str, Any] = field(
+        default_factory=_default_speculative_config
+    )
+    warmup_enabled: bool = True
+    venv_dir: str = "/content/colab-ai-node-runtime/vllm-venv"
     extra_args: list[str] = field(default_factory=list)
     work_dir: str = "/content/colab-ai-node-runtime/llama"
     startup_timeout_seconds: float = 300.0
@@ -163,16 +183,20 @@ def load_config(
         api_key_generated=api_key_generated,
     )
 
+    raw_speculative_config = llm_raw.get("speculative_config")
+    speculative_config = (
+        dict(raw_speculative_config)
+        if isinstance(raw_speculative_config, dict)
+        else _default_speculative_config()
+    )
+
     llm = LLMModuleConfig(
         enabled=bool(llm_raw.get("enabled", True)),
-        backend=str(llm_raw.get("backend", "llama_server")),
+        backend=str(llm_raw.get("backend", "llama_server")).strip().lower(),
         host=str(llm_raw.get("host", "127.0.0.1")),
         port=int(llm_raw.get("port", 8081)),
         model_hf_repo=str(
-            llm_raw.get(
-                "model_hf_repo",
-                "mradermacher/Huihui-Qwen3.5-27B-abliterated-i1-GGUF:Q4_K_M",
-            )
+            llm_raw.get("model_hf_repo", DEFAULT_LLM_MODEL_HF_REPO)
         ),
         model_path=str(llm_raw.get("model_path", "")),
         context_size=int(llm_raw.get("context_size", 16384)),
@@ -180,6 +204,18 @@ def load_config(
         flash_attention=str(llm_raw.get("flash_attention", "on")),
         cache_type_k=str(llm_raw.get("cache_type_k", "q8_0")),
         cache_type_v=str(llm_raw.get("cache_type_v", "q8_0")),
+        gpu_memory_utilization=float(
+            llm_raw.get("gpu_memory_utilization", 0.88)
+        ),
+        kv_cache_dtype=str(llm_raw.get("kv_cache_dtype", "fp8")).strip(),
+        enable_prefix_caching=bool(llm_raw.get("enable_prefix_caching", True)),
+        enable_sleep_mode=bool(llm_raw.get("enable_sleep_mode", True)),
+        enable_speculative=bool(llm_raw.get("enable_speculative", True)),
+        speculative_config=speculative_config,
+        warmup_enabled=bool(llm_raw.get("warmup_enabled", True)),
+        venv_dir=str(
+            llm_raw.get("venv_dir", "/content/colab-ai-node-runtime/vllm-venv")
+        ),
         extra_args=[str(arg) for arg in (llm_raw.get("extra_args") or [])],
         work_dir=str(
             llm_raw.get("work_dir", "/content/colab-ai-node-runtime/llama")
@@ -245,16 +281,32 @@ def load_config(
 
     if environ.get("LLM_ENABLED"):
         llm.enabled = _parse_bool(environ["LLM_ENABLED"])
+    if environ.get("NODE_LLM_BACKEND"):
+        llm.backend = environ["NODE_LLM_BACKEND"].strip().lower()
     if environ.get("LLM_PORT"):
         llm.port = int(environ["LLM_PORT"])
     if environ.get("LLM_MODEL_HF_REPO"):
         llm.model_hf_repo = environ["LLM_MODEL_HF_REPO"].strip()
+    if environ.get("NODE_LLM_MODEL"):
+        llm.model_hf_repo = environ["NODE_LLM_MODEL"].strip()
     if environ.get("LLM_MODEL_PATH"):
         llm.model_path = environ["LLM_MODEL_PATH"].strip()
     if environ.get("LLM_CONTEXT_SIZE"):
         llm.context_size = int(environ["LLM_CONTEXT_SIZE"])
     if environ.get("LLM_N_GPU_LAYERS"):
         llm.n_gpu_layers = int(environ["LLM_N_GPU_LAYERS"])
+    if environ.get("VLLM_GPU_MEMORY_UTILIZATION"):
+        llm.gpu_memory_utilization = float(
+            environ["VLLM_GPU_MEMORY_UTILIZATION"]
+        )
+    if environ.get("VLLM_KV_CACHE_DTYPE"):
+        llm.kv_cache_dtype = environ["VLLM_KV_CACHE_DTYPE"].strip()
+    if environ.get("ENABLE_SPECULATIVE"):
+        llm.enable_speculative = _parse_bool(environ["ENABLE_SPECULATIVE"])
+    if environ.get("NODE_LLM_WARMUP"):
+        llm.warmup_enabled = _parse_bool(environ["NODE_LLM_WARMUP"])
+    if environ.get("VLLM_VENV_DIR"):
+        llm.venv_dir = environ["VLLM_VENV_DIR"].strip()
     if environ.get("LLM_WORK_DIR"):
         llm.work_dir = environ["LLM_WORK_DIR"].strip()
     if environ.get("LLAMA_SERVER_BIN"):

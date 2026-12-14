@@ -2,6 +2,7 @@
 
 # 1. Standard Library
 import asyncio
+from collections.abc import Mapping
 import logging
 import os
 from pathlib import Path
@@ -381,6 +382,23 @@ class LlamaServerModule(BaseModule):
         self._resolved_binary = binary
         logger.info("Installed llama-server at %s", binary)
 
+    def build_env(
+        self,
+        binary: Path,
+        base_env: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Construct runtime environment variables for llama-server."""
+        env = dict(os.environ if base_env is None else base_env)
+        lib_dirs = collect_library_dirs(binary, Path(self.config.work_dir))
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        if existing_ld:
+            lib_dirs.append(existing_ld)
+        env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
+        env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        if self.hf_token:
+            env["HF_TOKEN"] = self.hf_token
+        return env
+
     async def start(self) -> None:
         """Install (if needed) and launch llama-server in the background."""
         if self._process is not None and self._process.returncode is None:
@@ -393,14 +411,7 @@ class LlamaServerModule(BaseModule):
             raise RuntimeError("llama-server binary is unavailable after install")
 
         cmd = self.build_command(binary_path=binary)
-        env = os.environ.copy()
-        lib_dirs = collect_library_dirs(binary, Path(self.config.work_dir))
-        existing_ld = env.get("LD_LIBRARY_PATH", "")
-        if existing_ld:
-            lib_dirs.append(existing_ld)
-        env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
-        if self.hf_token:
-            env["HF_TOKEN"] = self.hf_token
+        env = self.build_env(binary=binary)
 
         log_dir = Path(self.config.work_dir)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -446,6 +457,34 @@ class LlamaServerModule(BaseModule):
             await proc.wait()
 
         logger.info("llama-server stopped (returncode=%s)", proc.returncode)
+
+    async def warm_up(self) -> None:
+        """Send a short completion request after health check to warm up kernels."""
+        if not self.config.warmup_enabled:
+            return
+
+        model_id = self.config.model_path or self.config.model_hf_repo or "default"
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+            try:
+                models_resp = await client.get(f"{self.base_url}/v1/models")
+                if models_resp.status_code == 200:
+                    models_data = models_resp.json().get("data") or []
+                    if models_data and isinstance(models_data[0], dict):
+                        model_id = str(models_data[0].get("id") or model_id)
+            except httpx.HTTPError:
+                pass
+
+            resp = await client.post(
+                f"{self.base_url}/v1/chat/completions",
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "temperature": 0,
+                },
+            )
+            resp.raise_for_status()
+        logger.info("llama-server warm-up completed (model=%s).", model_id)
 
     def has_exited_unexpectedly(self) -> bool:
         return self._process is not None and self._process.returncode is not None

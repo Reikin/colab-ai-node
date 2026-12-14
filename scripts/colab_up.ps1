@@ -9,7 +9,7 @@
 param(
     [string]$SessionName = "ai-node",
 
-    [ValidateSet("default", "llm-only", "comfyui-only")]
+    [ValidateSet("default", "llm-only", "comfyui-only", "vllm-moe", "llama-dense27b")]
     [string]$Profile = "default",
 
     [string]$Gpu = "L4",

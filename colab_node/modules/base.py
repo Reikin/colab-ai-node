@@ -40,6 +40,23 @@ class BaseModule(ABC):
     async def is_healthy(self) -> bool:
         """Return True when the module is running and ready to serve requests."""
 
+    @property
+    def is_suspended(self) -> bool:
+        """Return True when the module is suspended (e.g., sleep mode) with VRAM released."""
+        return False
+
+    async def suspend(self) -> None:
+        """Suspend the module to release GPU VRAM (defaults to full stop)."""
+        await self.stop()
+
+    async def resume(self) -> None:
+        """Resume a suspended module (defaults to full start)."""
+        await self.start()
+
+    async def warm_up(self) -> None:
+        """Optional warm-up hook invoked after the module becomes healthy."""
+        return None
+
     def has_exited_unexpectedly(self) -> bool:
         """Optional hook to detect early crash while waiting for startup health."""
         return False
@@ -58,4 +75,5 @@ class BaseModule(ABC):
             "host": self.host,
             "port": self.port,
             "healthy": healthy,
+            "suspended": self.is_suspended,
         }

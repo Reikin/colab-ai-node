@@ -31,6 +31,7 @@ from colab_node.config import NodeConfig, PROJECT_ROOT, load_config
 from colab_node.modules.base import BaseModule
 from colab_node.modules.image_comfyui import ComfyUIModule
 from colab_node.modules.llm_llama import LlamaServerModule
+from colab_node.modules.llm_vllm import VllmServerModule
 from colab_node.vram_manager import VRAMManager
 
 
@@ -89,9 +90,14 @@ def _filter_response_headers(headers: httpx.Headers) -> dict[str, str]:
     return filtered
 
 
-def _render_admin_html(profile_name: str, description: str) -> str:
+def _render_admin_html(
+    profile_name: str,
+    description: str,
+    llm_backend: str = "llama_server",
+) -> str:
     safe_profile = html.escape(profile_name)
     safe_desc = html.escape(description or "Colab L4 單卡互斥切換節點")
+    safe_backend = html.escape(llm_backend or "llama_server")
     return f"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -251,7 +257,8 @@ def _render_admin_html(profile_name: str, description: str) -> str:
         <h2>目前模組狀態</h2>
         <div class="kv"><span>啟用中模組</span><strong id="active-module">讀取中...</strong></div>
         <div class="kv"><span>切換狀態</span><span id="switching-state">待命</span></div>
-        <div class="kv"><span>LLM (llama-server)</span><span id="llm-state">-</span></div>
+        <div class="kv"><span>LLM 引擎</span><code id="llm-backend">{safe_backend}</code></div>
+        <div class="kv"><span>LLM (<span id="llm-backend-label">{safe_backend}</span>)</span><span id="llm-state">-</span></div>
         <div class="kv"><span>ComfyUI</span><span id="comfyui-state">-</span></div>
       </section>
 
@@ -325,14 +332,23 @@ def _render_admin_html(profile_name: str, description: str) -> str:
         document.getElementById("switching-state").textContent =
           data.switching_to ? "正在切換至 " + data.switching_to + "..." : "待命";
 
+        function formatModuleState(mod) {{
+          if (!mod) return "未註冊";
+          if (!mod.enabled) return "已停用";
+          if (mod.healthy) return "運行中 (Port " + mod.port + ")";
+          if (mod.suspended) return "休眠中 (suspended / VRAM 已釋放)";
+          return "未啟動";
+        }}
+
+        if (data.llm_backend) {{
+          document.getElementById("llm-backend").textContent = data.llm_backend;
+          document.getElementById("llm-backend-label").textContent = data.llm_backend;
+        }}
+
         const llm = data.modules && data.modules.llm;
         const comfy = data.modules && data.modules.comfyui;
-        document.getElementById("llm-state").textContent = llm
-          ? (llm.enabled ? (llm.healthy ? "運行中 (Port " + llm.port + ")" : "未啟動") : "已停用")
-          : "未註冊";
-        document.getElementById("comfyui-state").textContent = comfy
-          ? (comfy.enabled ? (comfy.healthy ? "運行中 (Port " + comfy.port + ")" : "未啟動") : "已停用")
-          : "未註冊";
+        document.getElementById("llm-state").textContent = formatModuleState(llm);
+        document.getElementById("comfyui-state").textContent = formatModuleState(comfy);
 
         const comfyLink = document.getElementById("comfyui-link");
         if (data.active_module === "comfyui") {{
@@ -498,9 +514,21 @@ def build_comfyui_api_prompt(
 
 
 def build_default_vram_manager(config: NodeConfig) -> VRAMManager:
-    """Create default VRAMManager populated with LLM and ComfyUI modules."""
+    """Create default VRAMManager populated with configured LLM backend and ComfyUI."""
+    backend = config.llm.backend.strip().lower()
+    llm_module: BaseModule
+    if backend == "llama_server":
+        llm_module = LlamaServerModule(config.llm, hf_token=config.hf_token)
+    elif backend == "vllm":
+        llm_module = VllmServerModule(config.llm, hf_token=config.hf_token)
+    else:
+        raise ValueError(
+            f"Unsupported LLM backend '{config.llm.backend}'. "
+            "Expected 'llama_server' or 'vllm'."
+        )
+
     modules: dict[str, BaseModule] = {
-        "llm": LlamaServerModule(config.llm, hf_token=config.hf_token),
+        "llm": llm_module,
         "comfyui": ComfyUIModule(config.comfyui, hf_token=config.hf_token),
     }
     return VRAMManager(modules=modules)
@@ -665,7 +693,9 @@ def create_app(
         """Render Traditional Chinese VRAM & module control panel."""
         return HTMLResponse(
             content=_render_admin_html(
-                node_config.profile_name, node_config.description
+                node_config.profile_name,
+                node_config.description,
+                llm_backend=node_config.llm.backend,
             )
         )
 
@@ -678,6 +708,7 @@ def create_app(
         status_payload = await manager.get_status()
         status_payload["profile"] = node_config.profile_name
         status_payload["auth_user"] = node_config.auth.username
+        status_payload["llm_backend"] = node_config.llm.backend
         return status_payload
 
     @app.post(

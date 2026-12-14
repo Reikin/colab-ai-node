@@ -3,8 +3,12 @@
 # 1. Standard Library
 import argparse
 import base64
+from collections.abc import Callable
+from dataclasses import dataclass
+import json
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 # 2. Third-Party Libraries
@@ -16,6 +20,31 @@ DEFAULT_IMAGE_PROMPT = (
     "a cute orange tabby cat wearing tiny round glasses reading a book "
     "in a cozy sunlit cafe, detailed digital illustration"
 )
+
+
+@dataclass
+class ChatTestResult:
+    """Structured result and throughput metrics from a streaming chat test."""
+
+    text: str
+    model: str
+    ttft_ms: float
+    generation_seconds: float
+    total_seconds: float
+    output_tokens: int
+    tokens_estimated: bool
+    tokens_per_second: float
+
+    def format_metrics(self) -> str:
+        """Format TTFT, duration, output token count, and throughput."""
+        token_suffix = "（以 chunk 數估算）" if self.tokens_estimated else ""
+        return (
+            f"模型：{self.model}｜"
+            f"TTFT：{self.ttft_ms:.1f} ms｜"
+            f"生成耗時：{self.generation_seconds:.2f} s｜"
+            f"輸出 Token：{self.output_tokens}{token_suffix}｜"
+            f"平均速度：{self.tokens_per_second:.2f} tokens/sec"
+        )
 
 
 def normalize_base_url(raw_url: str) -> str:
@@ -31,8 +60,9 @@ def run_chat_test(
     base_url: str,
     headers: dict[str, str],
     question: str,
-) -> str:
-    """Query /v1/models and send a simple chat completion question."""
+    clock: Callable[[], float] = time.perf_counter,
+) -> ChatTestResult:
+    """Query /v1/models and run a streaming chat completion measuring TTFT and tok/s."""
     model_id = "default"
     try:
         models_resp = client.get(f"{base_url}/v1/models", headers=headers)
@@ -50,26 +80,118 @@ def run_chat_test(
         ],
         "temperature": 0.3,
         "max_tokens": 1024,
+        "stream": True,
+        "stream_options": {"include_usage": True},
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    resp = client.post(
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    token_chunks = 0
+    usage_completion_tokens: int | None = None
+    t_first_token: float | None = None
+
+    t_start = clock()
+    with client.stream(
+        "POST",
         f"{base_url}/v1/chat/completions",
         headers=headers,
         json=payload,
+    ) as resp:
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "").lower()
+
+        if "application/json" in content_type and "text/event-stream" not in content_type:
+            raw_body = resp.read()
+            t_first_token = clock()
+            data = json.loads(raw_body.decode("utf-8"))
+            usage = data.get("usage")
+            if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                usage_completion_tokens = int(usage["completion_tokens"])
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"Unexpected chat response (no choices): {data}")
+            message = choices[0].get("message") or {}
+            msg_content = str(message.get("content") or "")
+            msg_reasoning = str(message.get("reasoning_content") or "")
+            if msg_content:
+                content_parts.append(msg_content)
+                token_chunks += 1
+            if msg_reasoning:
+                reasoning_parts.append(msg_reasoning)
+                if not msg_content:
+                    token_chunks += 1
+        else:
+            for line in resp.iter_lines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith(":"):
+                    continue
+                if not stripped.startswith("data:"):
+                    continue
+                raw_data = stripped[5:].strip()
+                if raw_data == "[DONE]":
+                    break
+                chunk = json.loads(raw_data)
+                usage = chunk.get("usage")
+                if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                    usage_completion_tokens = int(usage["completion_tokens"])
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                delta_content = delta.get("content")
+                delta_reasoning = delta.get("reasoning_content")
+                has_token = False
+                if delta_content:
+                    content_parts.append(str(delta_content))
+                    has_token = True
+                if delta_reasoning:
+                    reasoning_parts.append(str(delta_reasoning))
+                    has_token = True
+                if has_token:
+                    if t_first_token is None:
+                        t_first_token = clock()
+                    token_chunks += 1
+
+    t_end = clock()
+    total_seconds = max(t_end - t_start, 1e-6)
+    if t_first_token is None:
+        t_first_token = t_end
+
+    ttft_ms = max(0.0, (t_first_token - t_start) * 1000.0)
+    decode_elapsed = t_end - t_first_token
+    generation_seconds = decode_elapsed if decode_elapsed > 0 else total_seconds
+
+    if usage_completion_tokens is not None and usage_completion_tokens > 0:
+        output_tokens = usage_completion_tokens
+        tokens_estimated = False
+    else:
+        output_tokens = token_chunks
+        tokens_estimated = True
+
+    tokens_per_second = (
+        output_tokens / generation_seconds if generation_seconds > 0 else 0.0
     )
-    resp.raise_for_status()
-    data = resp.json()
-    choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"Unexpected chat response (no choices): {data}")
-    message = choices[0].get("message") or {}
-    content = str(message.get("content") or "").strip()
+
+    content = "".join(content_parts).strip()
+    reasoning = "".join(reasoning_parts).strip()
     if content:
-        return content
-    reasoning = str(message.get("reasoning_content") or "").strip()
-    if reasoning:
-        return f"[reasoning_content]\n{reasoning}"
-    raise RuntimeError(f"Empty chat response content: {data}")
+        text = content
+    elif reasoning:
+        text = f"[reasoning_content]\n{reasoning}"
+    else:
+        raise RuntimeError("Empty streaming chat response content")
+
+    return ChatTestResult(
+        text=text,
+        model=model_id,
+        ttft_ms=ttft_ms,
+        generation_seconds=generation_seconds,
+        total_seconds=total_seconds,
+        output_tokens=output_tokens,
+        tokens_estimated=tokens_estimated,
+        tokens_per_second=tokens_per_second,
+    )
 
 
 def run_image_test(
@@ -172,8 +294,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.skip_chat:
             print(f"\n[2/3] 執行簡單問答測試（首次會自動切換至 LLM 模式）...")
             print(f"      問題：{args.question}")
-            answer = run_chat_test(client, base_url, headers, args.question)
-            print(f"      回覆：\n{answer}")
+            chat_result = run_chat_test(client, base_url, headers, args.question)
+            print(f"      效能：{chat_result.format_metrics()}")
+            print(f"      回覆：\n{chat_result.text}")
         else:
             print("\n[2/3] 已略過 LLM 問答測試。")
 
