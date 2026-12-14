@@ -23,8 +23,14 @@ from colab_node.modules.base import BaseModule
 logger = logging.getLogger(__name__)
 
 LLAMA_CPP_RELEASES_API = (
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
 )
+
+
+def _extract_cuda_version_tag(name: str) -> str | None:
+    """Extract normalized CUDA version string (e.g. '12.8', '13.5') from asset name."""
+    match = re.search(r"(?:cuda[-_]?|cu)(\d+(?:\.\d+)?)", name.lower())
+    return match.group(1) if match else None
 
 
 def detect_cuda_major_version() -> int | None:
@@ -101,6 +107,91 @@ def select_cuda_release_asset(
     return candidates[0][1]
 
 
+def select_cudart_asset(
+    assets: list[dict[str, Any]],
+    binary_asset: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Find matching Linux x64 cudart runtime archive for the chosen CUDA binary."""
+    binary_name = str(binary_asset.get("name", "")).lower()
+    target_cuda = _extract_cuda_version_tag(binary_name)
+    if not target_cuda:
+        return None
+
+    target_major = target_cuda.split(".", 1)[0]
+    exact_match: dict[str, Any] | None = None
+    major_match: dict[str, Any] | None = None
+
+    for asset in assets:
+        name = str(asset.get("name", "")).lower()
+        url = str(asset.get("browser_download_url", ""))
+        if not name or not url:
+            continue
+        if "cudart" not in name:
+            continue
+        if not name.endswith((".tar.gz", ".tgz", ".zip")):
+            continue
+        if "ubuntu" not in name and "linux" not in name:
+            continue
+        if "x64" not in name and "x86_64" not in name:
+            continue
+
+        asset_cuda = _extract_cuda_version_tag(name)
+        if not asset_cuda:
+            continue
+        if asset_cuda == target_cuda:
+            exact_match = asset
+            break
+        if "." not in target_cuda and asset_cuda.split(".", 1)[0] == target_major:
+            major_match = asset
+
+    return exact_match or major_match
+
+
+def select_release_and_assets(
+    releases: list[dict[str, Any]],
+    cuda_major: int | None = 12,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None] | None:
+    """Scan releases in order and pick the first with a compatible Linux x64 CUDA asset."""
+    for release in releases:
+        if not isinstance(release, dict) or release.get("draft"):
+            continue
+        assets = release.get("assets") or []
+        if not isinstance(assets, list) or not assets:
+            continue
+
+        binary_asset = select_cuda_release_asset(assets, cuda_major=cuda_major)
+        if binary_asset is not None:
+            cudart_asset = select_cudart_asset(assets, binary_asset)
+            return release, binary_asset, cudart_asset
+
+    return None
+
+
+def collect_library_dirs(binary: Path, work_dir: Path) -> list[str]:
+    """Collect deduplicated directories containing llama-server and extracted .so files."""
+    dirs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(directory: Path) -> None:
+        resolved = str(directory)
+        if resolved not in seen:
+            seen.add(resolved)
+            dirs.append(resolved)
+
+    _add(binary.parent)
+
+    release_root = work_dir / "release"
+    search_root = release_root if release_root.exists() else work_dir
+    if search_root.exists():
+        for candidate in sorted(search_root.rglob("*.so*")):
+            if candidate.is_file() and (
+                candidate.name.endswith(".so") or ".so." in candidate.name
+            ):
+                _add(candidate.parent)
+
+    return dirs
+
+
 def _extract_archive(archive_path: Path, target_dir: Path) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     lower = archive_path.name.lower()
@@ -109,7 +200,10 @@ def _extract_archive(archive_path: Path, target_dir: Path) -> None:
             zf.extractall(target_dir)
     elif lower.endswith((".tar.gz", ".tgz")):
         with tarfile.open(archive_path, "r:gz") as tf:
-            tf.extractall(target_dir)
+            if hasattr(tarfile, "tar_filter"):
+                tf.extractall(target_dir, filter="tar")
+            else:
+                tf.extractall(target_dir)
     else:
         raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
@@ -221,41 +315,62 @@ class LlamaServerModule(BaseModule):
         )
 
         headers = {"Accept": "application/vnd.github+json"}
+        downloaded_archives: list[Path] = []
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(300.0), follow_redirects=True
         ) as client:
             resp = await client.get(LLAMA_CPP_RELEASES_API, headers=headers)
             resp.raise_for_status()
-            release = resp.json()
+            payload = resp.json()
+            releases = payload if isinstance(payload, list) else [payload]
 
-            assets = release.get("assets", [])
-            chosen = select_cuda_release_asset(assets, cuda_major=cuda_major)
-            if chosen is None:
+            selected = select_release_and_assets(
+                releases, cuda_major=cuda_major
+            )
+            if selected is None:
                 raise RuntimeError(
                     "Unable to find a compatible Linux x64 llama.cpp release "
                     "asset. Set LLAMA_SERVER_BIN to a prebuilt llama-server."
                 )
 
-            archive_name = str(chosen["name"])
-            download_url = str(chosen["browser_download_url"])
-            archive_path = work_dir / archive_name
-            temp_path = work_dir / f"{archive_name}.part"
+            release, binary_asset, cudart_asset = selected
+            logger.info(
+                "Selected llama.cpp release %s: binary=%s, cudart=%s",
+                release.get("tag_name", "unknown"),
+                binary_asset.get("name"),
+                cudart_asset.get("name") if cudart_asset else None,
+            )
 
-            logger.info("Downloading %s ...", download_url)
-            async with client.stream("GET", download_url) as stream:
-                stream.raise_for_status()
-                with temp_path.open("wb") as fh:
-                    async for chunk in stream.aiter_bytes(chunk_size=1024 * 512):
-                        fh.write(chunk)
-            temp_path.replace(archive_path)
+            assets_to_download = [binary_asset]
+            if cudart_asset is not None:
+                assets_to_download.append(cudart_asset)
+
+            for asset in assets_to_download:
+                archive_name = str(asset["name"])
+                download_url = str(asset["browser_download_url"])
+                archive_path = work_dir / archive_name
+                temp_path = work_dir / f"{archive_name}.part"
+
+                logger.info("Downloading %s ...", download_url)
+                async with client.stream("GET", download_url) as stream:
+                    stream.raise_for_status()
+                    with temp_path.open("wb") as fh:
+                        async for chunk in stream.aiter_bytes(
+                            chunk_size=1024 * 512
+                        ):
+                            fh.write(chunk)
+                temp_path.replace(archive_path)
+                downloaded_archives.append(archive_path)
 
         extract_dir = work_dir / "release"
-        await asyncio.to_thread(_extract_archive, archive_path, extract_dir)
+        for archive_path in downloaded_archives:
+            await asyncio.to_thread(_extract_archive, archive_path, extract_dir)
 
         binary = _find_llama_server_binary(extract_dir)
         if binary is None:
+            archive_names = ", ".join(p.name for p in downloaded_archives)
             raise RuntimeError(
-                f"Extracted {archive_name}, but llama-server binary not found."
+                f"Extracted {archive_names}, but llama-server binary not found."
             )
 
         try:
@@ -279,11 +394,11 @@ class LlamaServerModule(BaseModule):
 
         cmd = self.build_command(binary_path=binary)
         env = os.environ.copy()
-        bin_dir = str(binary.parent)
+        lib_dirs = collect_library_dirs(binary, Path(self.config.work_dir))
         existing_ld = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = (
-            f"{bin_dir}:{existing_ld}" if existing_ld else bin_dir
-        )
+        if existing_ld:
+            lib_dirs.append(existing_ld)
+        env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
         if self.hf_token:
             env["HF_TOKEN"] = self.hf_token
 

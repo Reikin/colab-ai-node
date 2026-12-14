@@ -2,18 +2,27 @@
 
 # 1. Standard Library
 import asyncio
+import io
 from pathlib import Path
 import subprocess
+import tarfile
 from unittest.mock import patch
 
 # 2. Third-Party Libraries
+import httpx
 import pytest
 
 # 3. Local Application / Library
 from colab_node.config import ComfyUIModuleConfig, LLMModuleConfig
 from colab_node.modules.base import BaseModule
 from colab_node.modules.image_comfyui import ComfyUIModule
-from colab_node.modules.llm_llama import LlamaServerModule, select_cuda_release_asset
+from colab_node.modules.llm_llama import (
+    LLAMA_CPP_RELEASES_API,
+    LlamaServerModule,
+    collect_library_dirs,
+    select_cuda_release_asset,
+    select_release_and_assets,
+)
 from colab_node.vram_manager import VRAMManager, get_gpu_vram_info
 
 
@@ -233,3 +242,166 @@ def test_comfyui_command_and_workflow_sync(tmp_path: Path) -> None:
     copied_names = [p.name for p in copied]
     assert "flux_dev_fp8_basic.json" in copied_names
     assert "flux_dev_fp8_api.json" not in copied_names
+
+
+def _make_tar_gz_bytes(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for arcname, content in files.items():
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def test_select_release_skips_nightly_marker_and_picks_matching_cudart() -> None:
+    releases = [
+        {
+            "tag_name": "v1.1.1",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "nightly-tag.txt",
+                    "browser_download_url": "https://example.com/v1.1.1/nightly-tag.txt",
+                }
+            ],
+        },
+        {
+            "tag_name": "b13171",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://example.com/b13171/llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+                {
+                    "name": "cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://example.com/b13171/cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+                {
+                    "name": "llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                    "browser_download_url": "https://example.com/b13171/llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                },
+                {
+                    "name": "cudart-llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                    "browser_download_url": "https://example.com/b13171/cudart-llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                },
+            ],
+        },
+    ]
+
+    # CUDA 12 host skips v1.1.1 and selects cuda-12.8 binary + matching cudart
+    selected_12 = select_release_and_assets(releases, cuda_major=12)
+    assert selected_12 is not None
+    rel_12, bin_12, cudart_12 = selected_12
+    assert rel_12["tag_name"] == "b13171"
+    assert bin_12["name"] == "llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    assert cudart_12 is not None
+    assert (
+        cudart_12["name"]
+        == "cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    )
+
+    # CUDA 13 host skips v1.1.1 and selects cuda-13.5 binary + matching cudart
+    selected_13 = select_release_and_assets(releases, cuda_major=13)
+    assert selected_13 is not None
+    rel_13, bin_13, cudart_13 = selected_13
+    assert rel_13["tag_name"] == "b13171"
+    assert bin_13["name"] == "llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz"
+    assert cudart_13 is not None
+    assert (
+        cudart_13["name"]
+        == "cudart-llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz"
+    )
+
+
+async def test_llama_install_downloads_binary_and_cudart_and_collects_so_dirs(
+    tmp_path: Path,
+) -> None:
+    binary_tar = _make_tar_gz_bytes(
+        {
+            "build/bin/llama-server": b"#!/bin/sh\necho mock\n",
+            "build/bin/libllama.so": b"fake-libllama",
+        }
+    )
+    cudart_tar = _make_tar_gz_bytes(
+        {
+            "cudart/lib/libcudart.so.12": b"fake-libcudart",
+            "cudart/lib/libcublas.so.12": b"fake-libcublas",
+        }
+    )
+    releases_payload = [
+        {
+            "tag_name": "v1.1.1",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "nightly-tag.txt",
+                    "browser_download_url": "https://example.com/v1.1.1/nightly-tag.txt",
+                }
+            ],
+        },
+        {
+            "tag_name": "b13171",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://example.com/b13171/llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+                {
+                    "name": "cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://example.com/b13171/cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+            ],
+        },
+    ]
+
+    requested_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url == LLAMA_CPP_RELEASES_API:
+            return httpx.Response(200, json=releases_payload)
+        if url.endswith("/llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"):
+            return httpx.Response(200, content=binary_tar)
+        if url.endswith("/cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"):
+            return httpx.Response(200, content=cudart_tar)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    real_async_client = httpx.AsyncClient
+
+    def _mock_async_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    work_dir = tmp_path / "llama"
+    mod = LlamaServerModule(LLMModuleConfig(work_dir=str(work_dir)))
+
+    with (
+        patch("colab_node.modules.llm_llama.detect_cuda_major_version", return_value=12),
+        patch("colab_node.modules.llm_llama.shutil.which", return_value=None),
+        patch("colab_node.modules.llm_llama.httpx.AsyncClient", side_effect=_mock_async_client),
+    ):
+        await mod.install()
+
+    assert LLAMA_CPP_RELEASES_API in requested_urls
+    assert any(
+        u.endswith("llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz")
+        for u in requested_urls
+    )
+    assert any(
+        u.endswith("cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz")
+        for u in requested_urls
+    )
+
+    binary = mod.resolve_binary()
+    assert binary is not None
+    assert binary.name == "llama-server"
+    assert (work_dir / "release" / "cudart" / "lib" / "libcudart.so.12").is_file()
+
+    lib_dirs = collect_library_dirs(binary, work_dir)
+    assert str(binary.parent) in lib_dirs
+    assert str(work_dir / "release" / "cudart" / "lib") in lib_dirs
