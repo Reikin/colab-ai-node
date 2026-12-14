@@ -16,7 +16,7 @@ import websockets
 
 # 3. Local Application / Library
 from colab_node.config import load_config
-from colab_node.gateway import create_app
+from colab_node.gateway import _filter_request_headers, create_app
 from colab_node.modules.base import BaseModule
 from colab_node.vram_manager import VRAMManager
 
@@ -124,6 +124,7 @@ def _start_mock_comfyui_http_server() -> tuple[ThreadingHTTPServer, int, dict[st
     state: dict[str, Any] = {
         "submitted_prompts": [],
         "history_polls": 0,
+        "received_headers": [],
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -131,6 +132,14 @@ def _start_mock_comfyui_http_server() -> tuple[ThreadingHTTPServer, int, dict[st
             return None
 
         def do_GET(self) -> None:
+            state["received_headers"].append(
+                {
+                    "path": self.path,
+                    "host": self.headers.get("Host"),
+                    "origin": self.headers.get("Origin"),
+                    "referer": self.headers.get("Referer"),
+                }
+            )
             if self.path == "/":
                 body = b"<html><body>ComfyUI Mock Root</body></html>"
                 self.send_response(200)
@@ -140,7 +149,7 @@ def _start_mock_comfyui_http_server() -> tuple[ThreadingHTTPServer, int, dict[st
                 self.wfile.write(body)
                 return
 
-            if self.path == "/scripts/app.js":
+            if self.path in {"/scripts/app.js", "/assets/index.js"}:
                 body = b"console.log('comfyui mock');"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/javascript")
@@ -412,6 +421,7 @@ def test_openai_images_generations_auto_switches_and_returns_b64() -> None:
 def test_websocket_auth_and_comfyui_relay() -> None:
     # Spin up an ephemeral real WebSocket echo server on a background thread
     ws_port_holder: dict[str, int] = {}
+    ws_received_headers: list[dict[str, str | None]] = []
     ready_event = threading.Event()
     stop_holder: dict[str, Any] = {}
 
@@ -423,6 +433,13 @@ def test_websocket_auth_and_comfyui_relay() -> None:
         stop_holder["future"] = stop_future
 
         async def _handler(websocket: Any) -> None:
+            req_headers = websocket.request.headers
+            ws_received_headers.append(
+                {
+                    "host": req_headers.get("Host"),
+                    "origin": req_headers.get("Origin"),
+                }
+            )
             async for message in websocket:
                 if isinstance(message, bytes):
                     await websocket.send(b"echo:" + message)
@@ -478,15 +495,128 @@ def test_websocket_auth_and_comfyui_relay() -> None:
 
             # 4. Activate ComfyUI -> authorized WebSocket proxies bidirectionally
             client.post("/admin/switch/comfyui", headers=_auth_headers())
+            ws_headers = {
+                **_auth_headers(),
+                "Origin": "https://demo.trycloudflare.com",
+            }
             with client.websocket_connect(
-                "/ws?clientId=test-1", headers=_auth_headers()
+                "/ws?clientId=test-1", headers=ws_headers
             ) as ws:
                 ws.send_text("ping-comfy")
                 assert ws.receive_text() == "echo:ping-comfy"
                 ws.send_bytes(b"\x01\x02\x03")
                 assert ws.receive_bytes() == b"echo:\x01\x02\x03"
+
+            expected_host = f"127.0.0.1:{ws_port_holder['port']}"
+            assert len(ws_received_headers) == 1
+            assert ws_received_headers[0]["host"] == expected_host
+            assert ws_received_headers[0]["origin"] == f"http://{expected_host}"
     finally:
         stop_holder["loop"].call_soon_threadsafe(
             stop_holder["future"].set_result, None
         )
         ws_thread.join(timeout=5.0)
+
+
+def test_filter_request_headers_rewrites_origin_and_referer() -> None:
+    upstream_host = "127.0.0.1:8188"
+
+    # Localhost Origin & Referer
+    rewritten_local = _filter_request_headers(
+        {
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:8000",
+            "Referer": "http://127.0.0.1:8000/assets/index.js",
+            "Authorization": "Bearer secret",
+            "Accept": "*/*",
+        },
+        upstream_host,
+    )
+    assert rewritten_local["Host"] == "127.0.0.1:8188"
+    assert rewritten_local["Origin"] == "http://127.0.0.1:8188"
+    assert rewritten_local["Referer"] == "http://127.0.0.1:8188/assets/index.js"
+    assert "Authorization" not in rewritten_local
+    assert rewritten_local["Accept"] == "*/*"
+
+    # Cloudflare Tunnel Origin & Referer with query string
+    rewritten_tunnel = _filter_request_headers(
+        {
+            "origin": "https://demo.trycloudflare.com",
+            "referer": "https://demo.trycloudflare.com/assets/index.js?v=42",
+        },
+        upstream_host,
+    )
+    assert rewritten_tunnel["Host"] == "127.0.0.1:8188"
+    assert rewritten_tunnel["Origin"] == "http://127.0.0.1:8188"
+    assert (
+        rewritten_tunnel["Referer"]
+        == "http://127.0.0.1:8188/assets/index.js?v=42"
+    )
+
+    # Malformed or relative Referer must be skipped safely
+    rewritten_invalid = _filter_request_headers(
+        {"Referer": "http://[::1"},
+        upstream_host,
+    )
+    assert "Referer" not in rewritten_invalid
+    assert "Origin" not in rewritten_invalid
+
+    rewritten_relative = _filter_request_headers(
+        {"Referer": "/assets/index.js"},
+        upstream_host,
+    )
+    assert "Referer" not in rewritten_relative
+
+
+def test_comfyui_http_proxy_rewrites_origin_and_referer_headers() -> None:
+    comfy_server, comfy_port, state = _start_mock_comfyui_http_server()
+    try:
+        cfg = load_config(
+            "default", env={"NODE_AUTH_USER": TEST_USER, "NODE_API_KEY": TEST_KEY}
+        )
+        manager = VRAMManager(
+            modules={
+                "llm": UpstreamMockModule("llm", 18081),
+                "comfyui": UpstreamMockModule("comfyui", comfy_port),
+            },
+            health_poll_interval=0.01,
+        )
+        app = create_app(config=cfg, vram_manager=manager, auto_start=False)
+        expected_host = f"127.0.0.1:{comfy_port}"
+        expected_origin = f"http://{expected_host}"
+
+        with TestClient(app) as client:
+            client.post("/admin/switch/comfyui", headers=_auth_headers())
+
+            # 1. Localhost Origin + Referer
+            resp_local = client.get(
+                "/assets/index.js",
+                headers={
+                    **_auth_headers(),
+                    "Origin": "http://127.0.0.1:8000",
+                    "Referer": "http://127.0.0.1:8000/assets/index.js",
+                },
+            )
+            assert resp_local.status_code == 200
+            first_req = state["received_headers"][-1]
+            assert first_req["host"] == expected_host
+            assert first_req["origin"] == expected_origin
+            assert first_req["referer"] == f"{expected_origin}/assets/index.js"
+
+            # 2. Cloudflare Tunnel Origin
+            resp_tunnel = client.get(
+                "/assets/index.js",
+                headers={
+                    **_auth_headers(),
+                    "Origin": "https://demo.trycloudflare.com",
+                    "Referer": "https://demo.trycloudflare.com/assets/index.js",
+                },
+            )
+            assert resp_tunnel.status_code == 200
+            second_req = state["received_headers"][-1]
+            assert second_req["host"] == expected_host
+            assert second_req["origin"] == expected_origin
+            assert second_req["referer"] == f"{expected_origin}/assets/index.js"
+    finally:
+        comfy_server.shutdown()
+        comfy_server.server_close()

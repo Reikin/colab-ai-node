@@ -14,6 +14,7 @@ from pathlib import Path
 import secrets
 import time
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 # 2. Third-Party Libraries
@@ -59,6 +60,20 @@ def _filter_request_headers(
     for key, value in headers.items():
         lower = key.lower()
         if lower in HOP_BY_HOP_HEADERS or lower in {"host", "authorization"}:
+            continue
+        if lower == "origin":
+            filtered["Origin"] = f"http://{upstream_host}"
+            continue
+        if lower == "referer":
+            try:
+                parsed = urlsplit(value)
+            except ValueError:
+                continue
+            if not parsed.scheme or not parsed.netloc:
+                continue
+            filtered["Referer"] = urlunsplit(
+                ("http", upstream_host, parsed.path, parsed.query, "")
+            )
             continue
         filtered[key] = value
     filtered["Host"] = upstream_host
@@ -916,9 +931,14 @@ def create_app(
         if query:
             upstream_ws_url = f"{upstream_ws_url}?{query}"
 
+        upstream_origin = websockets.Origin(
+            f"http://{comfyui_module.host}:{comfyui_module.port}"
+        )
+
         try:
             async with websockets.connect(
                 upstream_ws_url,
+                origin=upstream_origin,
                 max_size=None,
                 open_timeout=15,
             ) as upstream_ws:
