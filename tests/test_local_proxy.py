@@ -31,6 +31,7 @@ from colab_node.local_proxy import (
     _default_spawn_ssh,
     build_ssh_forward_command,
     create_local_proxy_app,
+    is_local_control_request,
     load_local_proxy_config,
     resolve_ssh_key_pair,
 )
@@ -1220,3 +1221,66 @@ async def test_proxy_stop_reports_not_stopped_when_colab_stop_fails() -> None:
     body = resp.json()
     assert body["stopped"] is False
     assert body["state"] == STATE_ERROR
+
+
+def test_is_local_control_request_rules() -> None:
+    assert is_local_control_request("127.0.0.1", None) is True
+    assert is_local_control_request("::1", "http://localhost:8000") is True
+    assert is_local_control_request("127.0.0.1", "http://127.0.0.1:3000") is True
+    assert is_local_control_request("127.0.0.1", "https://evil.example") is False
+    assert is_local_control_request("127.0.0.1", "null") is False
+    assert is_local_control_request("192.168.1.20", None) is False
+    assert is_local_control_request(None, None) is False
+    # Regression: prefix tricks must not pass as loopback origins.
+    for bad in (
+        "http://127.0.0.1.evil.com",
+        "http://127.evil.com",
+        "http://localhost.evil.com",
+        "http://localhost@evil.example",
+        "http://[::1",
+    ):
+        assert is_local_control_request("127.0.0.1", bad) is False, bad
+    assert is_local_control_request("127.0.0.1", "http://[::1]:8000") is True
+    assert is_local_control_request("::ffff:127.0.0.1", None) is True
+    assert is_local_control_request("127.0.0.2", None) is True
+
+
+@pytest.mark.asyncio
+async def test_proxy_control_endpoints_reject_cross_site_and_remote_clients() -> None:
+    commands: list[list[str]] = []
+
+    async def fake_run_command(
+        cmd: list[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        commands.append(cmd)
+        return 0, "", ""
+
+    cfg = LocalProxyConfig(session_name="ai-node")
+    manager = ColabLifecycleManager(cfg, run_command=fake_run_command)
+    manager.state = STATE_READY
+    manager.last_activity_at = 1.0
+    app = create_local_proxy_app(config=cfg, manager=manager, start_watchdog=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+    ) as client:
+        for path in ("/proxy/start", "/proxy/stop"):
+            resp = await client.post(path, headers={"Origin": "https://evil.example"})
+            assert resp.status_code == 403
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("192.168.1.20", 5555)),
+        base_url="http://127.0.0.1:8000",
+    ) as client:
+        for path in ("/proxy/start", "/proxy/stop"):
+            assert (await client.post(path)).status_code == 403
+    assert commands == []
+    assert manager.state == STATE_READY
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+    ) as client:
+        ok = await client.post(
+            "/proxy/stop", headers={"Origin": "http://127.0.0.1:8000"}
+        )
+    assert ok.status_code == 200
+    assert ok.json()["stopped"] is True

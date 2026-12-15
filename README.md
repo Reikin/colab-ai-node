@@ -63,6 +63,7 @@ Google Colab L4 單卡可用 VRAM 約 **22.5 GB**，無法同時常駐 27B GGUF 
   - `GET /proxy/status`：查詢喚醒階段、已等待秒數、閒置秒數與進行中請求數
   - `POST /proxy/start`：手動立即觸發背景開機
   - `POST /proxy/stop`：手動立即關機（停止 SSH 轉發並執行 `colab stop`）
+  - 上述兩個控制端點僅接受本機（loopback）來源，且 `Origin` 必須為空或本機位址，其他網站的頁面無法跨站觸發開關機（回 403）
 
 #### 停止本機代理（可選一併關閉 Colab）
 ```powershell

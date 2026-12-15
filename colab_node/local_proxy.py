@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -136,6 +137,38 @@ def _redact_secrets(text: str, secrets_to_hide: list[str]) -> str:
 
 WILDCARD_BIND_HOSTS = frozenset({"0.0.0.0", "::", "*"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Exact loopback check: IP literals via ipaddress, names only `localhost`."""
+    if not host:
+        return False
+    name = host.strip().strip("[]").lower()
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return name == "localhost"
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
+
+
+def is_local_control_request(client_host: str | None, origin: str | None) -> bool:
+    """Allow control actions only from loopback clients and local (or absent) origins.
+
+    Browsers always send `Origin` on cross-site POSTs, so a page served from another
+    site cannot trigger start/stop; local CLIs such as curl or proxy_down.ps1 send none.
+    """
+    if not _is_loopback_host(client_host):
+        return False
+    if not origin:
+        return True
+    if origin.strip().lower() == "null":
+        return False
+    try:
+        origin_host = urlsplit(origin.strip()).hostname
+    except ValueError:
+        return False
+    return _is_loopback_host(origin_host)
 
 
 def _hosts_may_collide(host_a: str, host_b: str) -> bool:
@@ -1574,17 +1607,33 @@ def create_local_proxy_app(
         """Return detailed proxy lifecycle and idle watchdog status."""
         return lifecycle.get_status_snapshot()
 
+    def _require_local_control(request: Request) -> None:
+        client_host = request.client.host if request.client else None
+        if not is_local_control_request(client_host, request.headers.get("origin")):
+            logger.warning(
+                "Rejected non-local control request %s from %s (origin=%s)",
+                request.url.path,
+                client_host,
+                request.headers.get("origin"),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="此操作僅允許由本機發起。",
+            )
+
     @app.post("/proxy/start")
-    async def proxy_start() -> dict[str, Any]:
+    async def proxy_start(request: Request) -> dict[str, Any]:
         """Manually trigger background Colab startup."""
+        _require_local_control(request)
         started = await lifecycle.ensure_starting()
         payload = lifecycle.get_status_snapshot()
         payload["started"] = started
         return payload
 
     @app.post("/proxy/stop")
-    async def proxy_stop() -> dict[str, Any]:
+    async def proxy_stop(request: Request) -> dict[str, Any]:
         """Manually stop SSH tunnel and Colab session immediately."""
+        _require_local_control(request)
         snapshot = await lifecycle.shutdown_colab(reason="manual")
         snapshot["stopped"] = snapshot.get("state") != STATE_ERROR
         return snapshot
