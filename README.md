@@ -41,7 +41,41 @@ Google Colab L4 單卡可用 VRAM 約 **22.5 GB**，無法同時常駐 27B GGUF 
 
 ## 快速開始
 
-### 模式 A（推薦）：本機 `colab ssh` 啟動 ＋ Port Forwarding
+### 本機自動喚醒 Proxy（搭配 OpenCode / Orca Bot / Open WebUI，Scale-to-Zero 最推薦）
+> **優勢**：本機常駐輕量代理固定監聽 `http://127.0.0.1:8000`（SSH 內部轉發走 `127.0.0.1:18000`，埠號零衝突）。Colab 關機時 OpenCode / Open WebUI 查詢 `/v1/models` 仍回合法模型清單，發送對話會在 **0.1 秒內立刻回覆開機進度**並於背景自動執行 `colab new`、部署 Gateway 與建立 SSH 通道；閒置達設定時間（預設 20 分鐘）自動 `colab stop` 關機省點數。
+
+#### 一鍵啟動本機自動喚醒 Proxy
+```powershell
+# 背景常駐啟動（日誌寫入 $env:TEMP\colab-local-proxy.log）
+.\scripts\proxy_up.ps1 -Background
+
+# 自訂埠號、Profile、GPU 與閒置自動關機分鐘數
+.\scripts\proxy_up.ps1 -Port 8000 -Profile default -Gpu L4 -IdleMinutes 20 -Background
+```
+
+#### 接入 OpenCode（Orca Bot）／ Open WebUI ／ ComfyUI
+- **OpenAI Base URL（本機 OpenCode / SDK）**：`http://127.0.0.1:8000/v1`（API Key 可填任意字串，代理由記憶體自動注入遠端 `NODE_API_KEY`；本機代理預設僅綁定 `127.0.0.1`，請勿在未加防護下直接改綁 `0.0.0.0` 對區網開放）
+- **OpenAI Base URL（Docker Open WebUI）**：`http://host.docker.internal:8000/v1`
+- **推薦模型名稱**：填入 Profile 預設模型或簡短別名 `colab-llm`（就緒後會自動映射至遠端實際載入的模型 ID）
+- **即時狀態與控制面板**：瀏覽 `http://127.0.0.1:8000/admin`（開機中每 3 秒自動刷新並提供「立即開機／立即關機」按鈕，就緒後自動進入遠端 `/admin` 控制面板）
+- **管理 API**：
+  - `GET /health`：代理健康檢查與目前 `colab_state`
+  - `GET /proxy/status`：查詢喚醒階段、已等待秒數、閒置秒數與進行中請求數
+  - `POST /proxy/start`：手動立即觸發背景開機
+  - `POST /proxy/stop`：手動立即關機（停止 SSH 轉發並執行 `colab stop`）
+
+#### 停止本機代理（可選一併關閉 Colab）
+```powershell
+# 僅停止本機代理
+.\scripts\proxy_down.ps1
+
+# 停止本機代理並立即關閉遠端 Colab 實例
+.\scripts\proxy_down.ps1 -StopColab
+```
+
+---
+
+### 模式 A（手動）：本機 `colab ssh` 啟動 ＋ Port Forwarding
 > **優勢**：免開瀏覽器操作 Colab Notebook、**零公網暴露**（`ENABLE_TUNNEL=0` 不啟 `cloudflared`）、本機固定使用 `http://127.0.0.1:8000`（Docker 固定 `http://host.docker.internal:8000/v1`），重啟不用一直換網址。
 
 #### 事前準備（一次性）
@@ -192,7 +226,8 @@ uv run pytest
 - `tests/test_auth.py`：Bearer Token、HTTP Basic Auth、401 攔截與 `/health` 免驗證
 - `tests/test_vram_manager.py`：互斥切換順序、卸載、`asyncio.Lock` 併發保護、無 GPU 降級與 `llama.cpp` Release / `cudart` 篩選
 - `tests/test_gateway.py`：控制面板、`/v1/*` 自動切換與 SSE 串流代理、`/v1/images/generations` 生圖流程、ComfyUI 根路徑轉導／代理與 WebSocket `/ws` 認證
-- `tests/test_notebook_and_profiles.py`：Profile YAML、ComfyUI UI/API Workflow JSON、Colab Notebook、SSH 啟動腳本、Docker Compose 與全 Repo 密鑰及 LF 換行掃描
+- `tests/test_local_proxy.py`：本機 Scale-to-Zero 自動喚醒代理狀態機（含 HTTP 404 重建）、單飛鎖、A 模式非串流與 SSE 秒回、模型別名映射、閒置自動關機 Watchdog 與上游斷線自癒
+- `tests/test_notebook_and_profiles.py`：Profile YAML、ComfyUI UI/API Workflow JSON、Colab Notebook、SSH 與本機 Proxy 啟動腳本、Docker Compose 與全 Repo 密鑰及 LF 換行掃描
 
 ---
 

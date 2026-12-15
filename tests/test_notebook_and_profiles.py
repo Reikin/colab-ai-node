@@ -246,6 +246,44 @@ def test_colab_cli_ssh_scripts_and_docker_host_gateway() -> None:
     assert "colab stop --all" in down_script
 
 
+def test_local_proxy_scripts_structure() -> None:
+    proxy_up_path = PROJECT_ROOT / "scripts" / "proxy_up.ps1"
+    proxy_down_path = PROJECT_ROOT / "scripts" / "proxy_down.ps1"
+    assert proxy_up_path.is_file()
+    assert proxy_down_path.is_file()
+
+    proxy_up = proxy_up_path.read_text(encoding="utf-8")
+    assert "colab_node.local_proxy" in proxy_up
+    assert "[int]$Port = 8000" in proxy_up
+    assert "[int]$UpstreamPort = 18000" in proxy_up
+    assert '[string]$Profile = "default"' in proxy_up
+    assert '[string]$Gpu = "L4"' in proxy_up
+    assert "[int]$IdleMinutes = 20" in proxy_up
+    assert "[switch]$Background" in proxy_up
+    assert "colab-local-proxy.log" in proxy_up
+    assert "LOCAL_PROXY_PORT" in proxy_up
+    assert "LOCAL_PROXY_UPSTREAM_PORT" in proxy_up
+    assert "LOCAL_PROXY_IDLE_TIMEOUT_SECONDS" in proxy_up
+    for profile_option in (
+        "default",
+        "llm-only",
+        "comfyui-only",
+        "vllm-moe",
+        "llama-dense27b",
+    ):
+        assert f'"{profile_option}"' in proxy_up
+
+    proxy_down = proxy_down_path.read_text(encoding="utf-8")
+    assert "[switch]$StopColab" in proxy_down
+    assert "/proxy/stop" in proxy_down
+    assert "colab stop -s" in proxy_down
+    assert "colab_node\\.local_proxy" in proxy_down
+    assert "$probeHost" in proxy_down
+    assert "$pidFromFile" in proxy_down
+    assert "$stopResult.stopped" in proxy_down
+    assert "colab\\s+ssh\\s+--proxy-mode" in proxy_down
+
+
 def test_local_docker_compose_valid_yaml() -> None:
     compose_path = PROJECT_ROOT / "local" / "docker-compose.yml"
     assert compose_path.is_file()
