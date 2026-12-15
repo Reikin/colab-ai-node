@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 # 3. Local Application / Library
-from colab_node.config import LLMModuleConfig
+from colab_node.config import LLMModuleConfig, load_config
 from colab_node.modules.llm_llama import LlamaServerModule
 from colab_node.modules.llm_vllm import VllmServerModule
 
@@ -36,6 +36,7 @@ def test_vllm_build_command_default_flags() -> None:
         context_size=16384,
         gpu_memory_utilization=0.88,
         kv_cache_dtype="fp8",
+        attention_backend="TRITON_ATTN",
         enable_prefix_caching=True,
         enable_sleep_mode=True,
         enable_speculative=True,
@@ -58,6 +59,10 @@ def test_vllm_build_command_default_flags() -> None:
         and cmd[cmd.index("--gpu-memory-utilization") + 1] == "0.88"
     )
     assert "--kv-cache-dtype" in cmd and cmd[cmd.index("--kv-cache-dtype") + 1] == "fp8"
+    assert (
+        "--attention-backend" in cmd
+        and cmd[cmd.index("--attention-backend") + 1] == "TRITON_ATTN"
+    )
     assert "--enable-prefix-caching" in cmd
     assert "--enable-sleep-mode" in cmd
     assert "--speculative-config" in cmd
@@ -87,6 +92,7 @@ def test_vllm_build_command_optional_flags_disabled() -> None:
     assert cmd[2] == "/models/local-awq"
     assert "--gpu-memory-utilization" in cmd and cmd[cmd.index("--gpu-memory-utilization") + 1] == "0.92"
     assert "--kv-cache-dtype" not in cmd
+    assert "--attention-backend" not in cmd
     assert "--enable-prefix-caching" not in cmd
     assert "--enable-sleep-mode" not in cmd
     assert "--speculative-config" not in cmd
@@ -99,6 +105,7 @@ def test_vllm_build_env_injects_required_variables() -> None:
     assert env_no_token["VLLM_USE_V1"] == "1"
     assert env_no_token["HF_HUB_ENABLE_HF_TRANSFER"] == "1"
     assert env_no_token["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert env_no_token["VLLM_USE_FLASHINFER_SAMPLER"] == "0"
     assert "HF_TOKEN" not in env_no_token
 
     mod_with_token = VllmServerModule(
@@ -323,3 +330,10 @@ async def test_vllm_and_llama_warm_up_requests() -> None:
 
     llama_env = llama_mod.build_env(Path("/opt/llama/llama-server"), base_env={})
     assert llama_env["HF_HUB_ENABLE_HF_TRANSFER"] == "1"
+
+
+def test_vllm_moe_profile_uses_triton_attention_for_l4() -> None:
+    cfg = load_config(profile="vllm-moe", env={"NODE_API_KEY": "profile-test-key"})
+    assert cfg.llm.attention_backend == "TRITON_ATTN"
+    cmd = VllmServerModule(cfg.llm).build_command(binary_path="/opt/vllm")
+    assert cmd[cmd.index("--attention-backend") + 1] == "TRITON_ATTN"

@@ -22,6 +22,9 @@ modules:
     # 雙模組切換預留顯存緩衝；若 comfyui.enabled=false（純 LLM）可透過 VLLM_GPU_MEMORY_UTILIZATION=0.92 覆寫
     gpu_memory_utilization: 0.88
     kv_cache_dtype: "fp8"
+    # L4 (sm89): FLASH_ATTN lacks FP8 KV support and FlashInfer needs ninja/nvcc to
+    # JIT-compile on Colab, so use Triton attention (FP8 KV on any GPU, no ninja).
+    attention_backend: "TRITON_ATTN"
     enable_prefix_caching: true
     enable_sleep_mode: true
     enable_speculative: true

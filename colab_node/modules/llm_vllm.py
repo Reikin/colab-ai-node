@@ -102,6 +102,10 @@ class VllmServerModule(BaseModule):
         if kv_cache_dtype:
             cmd.extend(["--kv-cache-dtype", kv_cache_dtype])
 
+        attention_backend = self.config.attention_backend.strip()
+        if attention_backend:
+            cmd.extend(["--attention-backend", attention_backend])
+
         if self.config.enable_prefix_caching:
             cmd.append("--enable-prefix-caching")
 
@@ -133,6 +137,9 @@ class VllmServerModule(BaseModule):
         env["VLLM_USE_V1"] = "1"
         env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        # Colab has no ninja/nvcc, so FlashInfer kernels cannot be JIT-compiled and
+        # no prebuilt flashinfer-cubin matches vLLM's flashinfer-python 0.7.x.
+        env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         if self.hf_token:
             env["HF_TOKEN"] = self.hf_token
         return env

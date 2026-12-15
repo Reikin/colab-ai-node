@@ -62,6 +62,8 @@ class LLMModuleConfig:
     cache_type_v: str = "q8_0"
     gpu_memory_utilization: float = 0.88
     kv_cache_dtype: str = "fp8"
+    # vLLM attention backend (e.g. TRITON_ATTN); empty lets vLLM auto-select.
+    attention_backend: str = ""
     enable_prefix_caching: bool = True
     enable_sleep_mode: bool = True
     enable_speculative: bool = True
@@ -208,6 +210,7 @@ def load_config(
             llm_raw.get("gpu_memory_utilization", 0.88)
         ),
         kv_cache_dtype=str(llm_raw.get("kv_cache_dtype", "fp8")).strip(),
+        attention_backend=str(llm_raw.get("attention_backend", "")).strip(),
         enable_prefix_caching=bool(llm_raw.get("enable_prefix_caching", True)),
         enable_sleep_mode=bool(llm_raw.get("enable_sleep_mode", True)),
         enable_speculative=bool(llm_raw.get("enable_speculative", True)),
