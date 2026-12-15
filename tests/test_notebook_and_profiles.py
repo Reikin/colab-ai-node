@@ -75,6 +75,9 @@ def test_all_profiles_parse_and_load() -> None:
         default_cfg.llm.model_hf_repo
         == "mradermacher/Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M"
     )
+    assert default_cfg.llm.context_size >= 65536
+    assert default_cfg.llm.context_size == 65536
+    assert default_cfg.llm.extra_args == ["-np", "1"]
     assert default_cfg.comfyui.enabled is True
     assert default_cfg.auth.api_key_generated is True
     assert len(default_cfg.auth.api_key) >= 24
@@ -86,6 +89,9 @@ def test_all_profiles_parse_and_load() -> None:
         llm_cfg.llm.model_hf_repo
         == "mradermacher/Huihui-Qwen3-30B-A3B-Instruct-2507-abliterated-i1-GGUF:Q4_K_M"
     )
+    assert llm_cfg.llm.context_size >= 65536
+    assert llm_cfg.llm.context_size == 65536
+    assert llm_cfg.llm.extra_args == ["-np", "1"]
     assert llm_cfg.comfyui.enabled is False
 
     comfy_cfg = load_config("comfyui-only", env={"NODE_API_KEY": "k"})
@@ -99,6 +105,8 @@ def test_all_profiles_parse_and_load() -> None:
         dense_cfg.llm.model_hf_repo
         == "mradermacher/Huihui-Qwen3.5-27B-abliterated-i1-GGUF:Q4_K_M"
     )
+    assert dense_cfg.llm.context_size == 32768
+    assert dense_cfg.llm.extra_args == ["-np", "1"]
     assert dense_cfg.comfyui.enabled is True
 
     vllm_cfg = load_config("vllm-moe", env={"NODE_API_KEY": "k"})
@@ -108,6 +116,7 @@ def test_all_profiles_parse_and_load() -> None:
         vllm_cfg.llm.model_hf_repo
         == "cyankiwi/Qwen3-30B-A3B-Instruct-2507-AWQ-4bit"
     )
+    assert vllm_cfg.llm.context_size == 32768
     assert vllm_cfg.llm.gpu_memory_utilization == 0.88
     assert vllm_cfg.llm.kv_cache_dtype == "fp8"
     assert vllm_cfg.llm.enable_prefix_caching is True

@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 # 3. Local Application / Library
-from colab_node.config import ComfyUIModuleConfig, LLMModuleConfig
+from colab_node.config import ComfyUIModuleConfig, LLMModuleConfig, load_config
 from colab_node.modules.base import BaseModule
 from colab_node.modules.image_comfyui import ComfyUIModule
 from colab_node.modules.llm_llama import (
@@ -211,8 +211,14 @@ def test_llama_command_and_cuda_asset_selection() -> None:
     assert "-fa" in cmd and "on" in cmd
     assert "-ctk" in cmd and "q8_0" in cmd
     assert "-ctv" in cmd and "q8_0" in cmd
-    assert "-c" in cmd and "16384" in cmd
+    assert "-c" in cmd and cmd[cmd.index("-c") + 1] == "65536"
     assert "-ngl" in cmd and "99" in cmd
+
+    default_profile_cmd = LlamaServerModule(
+        load_config("default", env={"NODE_API_KEY": "k"}).llm
+    ).build_command(binary_path="/opt/llama/llama-server")
+    assert default_profile_cmd[default_profile_cmd.index("-c") + 1] == "65536"
+    assert default_profile_cmd[default_profile_cmd.index("-np") + 1] == "1"
 
     assets = [
         {

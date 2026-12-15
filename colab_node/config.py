@@ -55,7 +55,7 @@ class LLMModuleConfig:
     port: int = 8081
     model_hf_repo: str = DEFAULT_LLM_MODEL_HF_REPO
     model_path: str = ""
-    context_size: int = 16384
+    context_size: int = 65536
     n_gpu_layers: int = 99
     flash_attention: str = "on"
     cache_type_k: str = "q8_0"
@@ -201,7 +201,7 @@ def load_config(
             llm_raw.get("model_hf_repo", DEFAULT_LLM_MODEL_HF_REPO)
         ),
         model_path=str(llm_raw.get("model_path", "")),
-        context_size=int(llm_raw.get("context_size", 16384)),
+        context_size=int(llm_raw.get("context_size", 65536)),
         n_gpu_layers=int(llm_raw.get("n_gpu_layers", 99)),
         flash_attention=str(llm_raw.get("flash_attention", "on")),
         cache_type_k=str(llm_raw.get("cache_type_k", "q8_0")),

@@ -18,7 +18,7 @@ modules:
     port: 8081
     model_hf_repo: "cyankiwi/Qwen3-30B-A3B-Instruct-2507-AWQ-4bit"
     model_path: ""
-    context_size: 16384
+    context_size: 32768
     # 雙模組切換預留顯存緩衝；若 comfyui.enabled=false（純 LLM）可透過 VLLM_GPU_MEMORY_UTILIZATION=0.92 覆寫
     gpu_memory_utilization: 0.88
     kv_cache_dtype: "fp8"

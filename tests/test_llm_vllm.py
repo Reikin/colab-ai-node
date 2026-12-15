@@ -335,5 +335,7 @@ async def test_vllm_and_llama_warm_up_requests() -> None:
 def test_vllm_moe_profile_uses_triton_attention_for_l4() -> None:
     cfg = load_config(profile="vllm-moe", env={"NODE_API_KEY": "profile-test-key"})
     assert cfg.llm.attention_backend == "TRITON_ATTN"
+    assert cfg.llm.context_size == 32768
     cmd = VllmServerModule(cfg.llm).build_command(binary_path="/opt/vllm")
     assert cmd[cmd.index("--attention-backend") + 1] == "TRITON_ATTN"
+    assert cmd[cmd.index("--max-model-len") + 1] == "32768"

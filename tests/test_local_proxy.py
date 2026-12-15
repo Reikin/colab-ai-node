@@ -887,8 +887,10 @@ async def test_default_spawn_ssh_uses_devnull_and_run_command_kills_on_cancel(
             return -9
 
     hanging = HangingProc()
+    run_cmd_kwargs: dict[str, Any] = {}
 
     async def fake_exec_hanging(*args: Any, **kwargs: Any) -> HangingProc:
+        run_cmd_kwargs.update(kwargs)
         return hanging
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_hanging)
@@ -897,8 +899,38 @@ async def test_default_spawn_ssh_uses_devnull_and_run_command_kills_on_cancel(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert run_cmd_kwargs["stdin"] == asyncio.subprocess.DEVNULL
+    assert run_cmd_kwargs["stdout"] == asyncio.subprocess.PIPE
+    assert run_cmd_kwargs["stderr"] == asyncio.subprocess.PIPE
     assert hanging.killed is True
     assert hanging.waited is True
+
+
+@pytest.mark.asyncio
+async def test_default_run_command_passes_stdin_devnull(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_kwargs: dict[str, Any] = {}
+
+    class QuickProc:
+        def __init__(self) -> None:
+            self.returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"ok\n", b""
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> QuickProc:
+        captured_kwargs.update(kwargs)
+        return QuickProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    rc, out, err = await _default_run_command(["colab", "sessions"], timeout=5.0)
+    assert rc == 0
+    assert out == "ok\n"
+    assert err == ""
+    assert captured_kwargs["stdin"] == asyncio.subprocess.DEVNULL
+    assert captured_kwargs["stdout"] == asyncio.subprocess.PIPE
+    assert captured_kwargs["stderr"] == asyncio.subprocess.PIPE
 
 
 @pytest.mark.asyncio
