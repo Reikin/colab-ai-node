@@ -7,6 +7,13 @@ Split into focused submodules; every public name stays importable from here.
 from colab_node.local_proxy.app import (
     create_local_proxy_app,
 )
+from colab_node.local_proxy.catalog import (
+    discover_profile_models,
+    load_profile_model,
+    PROFILE_MODEL_PREFIX,
+    profile_model_id,
+    ProfileModel,
+)
 from colab_node.local_proxy.cli import _configure_logging, main
 from colab_node.local_proxy.config import (
     logger,
@@ -16,6 +23,7 @@ from colab_node.local_proxy.config import (
     _resolve_profile_metadata,
     _validate_session_name,
     is_local_control_request,
+    is_trusted_origin,
     load_local_proxy_config,
     LocalProxyConfig,
     LOOPBACK_HOSTS,
@@ -72,7 +80,6 @@ from colab_node.local_proxy.ui import (
 )
 
 __all__ = [
-    "logger",
     "ClockFn",
     "ColabLifecycleManager",
     "CommandRunner",
@@ -82,7 +89,9 @@ __all__ = [
     "LOOPBACK_HOSTS",
     "LocalProxyConfig",
     "ModelProber",
+    "PROFILE_MODEL_PREFIX",
     "ProcessSpawner",
+    "ProfileModel",
     "SESSION_NAME_PATTERN",
     "STARTING_STATES",
     "STATE_CREATING_SESSION",
@@ -113,13 +122,18 @@ __all__ = [
     "build_ssh_forward_command",
     "build_wakeup_message",
     "create_local_proxy_app",
+    "discover_profile_models",
     "filter_proxy_request_headers",
     "filter_proxy_response_headers",
     "is_colab_ssh_404",
     "is_local_control_request",
+    "is_trusted_origin",
     "iter_chat_completion_sse",
     "load_local_proxy_config",
+    "load_profile_model",
+    "logger",
     "main",
+    "profile_model_id",
     "render_wakeup_status_html",
     "resolve_ssh_key_pair",
     "session_exists_in_output",

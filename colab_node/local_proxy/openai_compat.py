@@ -22,6 +22,17 @@ def build_wakeup_message(
     elapsed = snapshot.get("startup_elapsed_seconds")
     prev_error = snapshot.get("previous_error") or snapshot.get("last_error")
 
+    pending_profile = snapshot.get("pending_profile")
+    if snapshot.get("switching") and pending_profile:
+        return "\n".join(
+            [
+                f"🔄 正在切換模型至 colab-{pending_profile}（Profile：{pending_profile}）。",
+                f"目前進度：{stage_message}",
+                "切換需要先關閉目前的 Colab 再重新開機與載入模型，預估 5–8 分鐘，完成後再發送一次訊息即可開始對話。",
+                f"進度看板：http://127.0.0.1:{proxy_port}/admin",
+            ]
+        )
+
     if state == STATE_STOPPING:
         return "\n".join(
             [

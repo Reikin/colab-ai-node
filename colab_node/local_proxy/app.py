@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import json
 import logging
+import time
 from typing import Any
 
 # 2. Third-Party Libraries
@@ -25,6 +26,7 @@ import websockets
 # 3. Local Application / Library
 from colab_node.local_proxy.config import (
     is_local_control_request,
+    is_trusted_origin,
     load_local_proxy_config,
     LocalProxyConfig,
 )
@@ -226,9 +228,32 @@ def create_local_proxy_app(
 
     @app.post("/proxy/start")
     async def proxy_start(request: Request) -> dict[str, Any]:
-        """Manually trigger background Colab startup."""
+        """Manually trigger background Colab startup, optionally with `{"profile": ...}`."""
         _require_local_control(request)
-        started = await lifecycle.ensure_starting()
+        requested_profile: str | None = None
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="請求內容必須是 JSON。",
+                ) from exc
+            if isinstance(body, dict) and body.get("profile") is not None:
+                requested_profile = str(body["profile"])
+
+        switching = False
+        if requested_profile is not None:
+            try:
+                outcome = await lifecycle.request_profile(requested_profile)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
+            switching = outcome == "switching"
+        started = switching or await lifecycle.ensure_starting()
         payload = lifecycle.get_status_snapshot()
         payload["started"] = started
         return payload
@@ -244,18 +269,55 @@ def create_local_proxy_app(
     @app.get("/v1/models")
     async def list_models(request: Request) -> Response:
         """Forward /v1/models when ready; return valid fallback model list otherwise."""
-        if not lifecycle.is_ready:
+        if not lifecycle.is_serving:
             return JSONResponse(
                 status_code=status.HTTP_200_OK,
                 content=lifecycle.get_fallback_models_payload(),
             )
+        fallback = JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=lifecycle.get_fallback_models_payload(),
+        )
         try:
-            return await _proxy_http_to_upstream(request, "/v1/models")
+            upstream_resp = await _proxy_http_to_upstream(request, "/v1/models")
         except HTTPException:
-            return JSONResponse(
-                status_code=status.HTTP_200_OK,
-                content=lifecycle.get_fallback_models_payload(),
-            )
+            return fallback
+        body = b""
+        try:
+            if isinstance(upstream_resp, StreamingResponse):
+                body = b"".join(
+                    [chunk async for chunk in upstream_resp.body_iterator]
+                )
+            else:
+                body = bytes(upstream_resp.body)
+        except httpx.HTTPError:
+            return fallback
+        finally:
+            iterator = getattr(upstream_resp, "body_iterator", None)
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        try:
+            listing = json.loads(body.decode("utf-8"))
+            data = listing["data"]
+            if upstream_resp.status_code != 200 or not isinstance(data, list):
+                raise ValueError("unexpected upstream /v1/models payload")
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+            # e.g. comfyui-only profile: keep the picker usable so users can switch.
+            return fallback
+        # Keep upstream models first, then append every selectable profile model.
+        known = {item.get("id") for item in data if isinstance(item, dict)}
+        for model_id in lifecycle.catalog_model_ids():
+            if model_id not in known:
+                data.append(
+                    {
+                        "id": model_id,
+                        "object": "model",
+                        "created": int(time.time()),
+                        "owned_by": "colab-ai-node",
+                    }
+                )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=listing)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
@@ -272,8 +334,36 @@ def create_local_proxy_app(
             except (UnicodeDecodeError, json.JSONDecodeError):
                 parsed_ok = False
 
-        if not lifecycle.is_ready:
-            await lifecycle.ensure_starting()
+        target_profile = lifecycle.profile_for_model(
+            payload.get("model") if isinstance(payload.get("model"), str) else None
+        )
+        switching = lifecycle.is_switching
+        # A model switch stops the running VM, so only same-machine clients may
+        # trigger it: browsers always send Origin on cross-site simple POSTs.
+        if (
+            target_profile is not None
+            and (
+                target_profile != lifecycle.active_profile
+                or lifecycle.is_switching
+                or lifecycle.pending_profile is not None
+            )
+            and not is_trusted_origin(request.headers.get("origin"))
+        ):
+            logger.warning(
+                "Rejected model switch to '%s' from untrusted origin %s",
+                target_profile,
+                request.headers.get("origin"),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="切換模型僅允許由本機發起。",
+            )
+        if target_profile is not None:
+            switching = (await lifecycle.request_profile(target_profile)) == "switching"
+
+        if switching or not lifecycle.is_ready:
+            if not switching:
+                await lifecycle.ensure_starting()
             snapshot = lifecycle.get_status_snapshot()
             requested_model = str(
                 payload.get("model") or lifecycle.effective_model_id
@@ -321,7 +411,7 @@ def create_local_proxy_app(
     @app.post("/v1/images/generations")
     async def images_generations(request: Request) -> Response:
         """Forward image generation when ready; trigger wakeup and return 503 otherwise."""
-        if not lifecycle.is_ready:
+        if not lifecycle.is_serving:
             await lifecycle.ensure_starting()
             snapshot = lifecycle.get_status_snapshot()
             return JSONResponse(
@@ -341,7 +431,7 @@ def create_local_proxy_app(
         websocket: WebSocket,
         upstream_path: str,
     ) -> None:
-        if not lifecycle.is_ready:
+        if not lifecycle.is_serving:
             await websocket.close(
                 code=status.WS_1013_TRY_AGAIN_LATER,
                 reason="Colab is not ready",
@@ -462,7 +552,7 @@ def create_local_proxy_app(
     async def proxy_catchall_http(request: Request, path: str = "") -> Response:
         """Proxy all remaining HTTP routes when ready; serve status page for / and /admin offline."""
         upstream_path = f"/{path}" if path else "/"
-        if lifecycle.is_ready:
+        if lifecycle.is_serving:
             return await _proxy_http_to_upstream(request, upstream_path)
 
         normalized = upstream_path.rstrip("/") or "/"

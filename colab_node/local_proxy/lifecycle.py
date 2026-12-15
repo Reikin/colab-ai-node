@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 # 3. Local Application / Library
+from colab_node.local_proxy.catalog import ProfileModel, profile_model_id
 from colab_node.local_proxy.config import LocalProxyConfig, _redact_secrets
 from colab_node.local_proxy.constants import (
     ClockFn,
@@ -43,6 +44,11 @@ from colab_node.local_proxy.remote import (
 
 logger = logging.getLogger("colab_node.local_proxy")
 
+# Exact `colab sessions` output when the server holds no assignments at all.
+NO_SERVER_SESSIONS_LINE = "[colab] No active sessions found on server."
+# Every assignment line printed by `colab sessions` contains this marker.
+ASSIGNMENT_LINE_MARKER = "| Hardware:"
+
 
 class ColabLifecycleManager:
     """Single-flight state machine managing Colab VM, Gateway bootstrap, SSH tunnel, and idle watchdog."""
@@ -60,12 +66,26 @@ class ColabLifecycleManager:
         self.config = config
         self._run_command = run_command or _default_run_command
         self._spawn_ssh = spawn_ssh or _default_spawn_ssh
-        if probe_upstream_models is not None:
-            self._probe_upstream_models = probe_upstream_models
-        elif config.llm_enabled:
-            self._probe_upstream_models = _default_probe_upstream_models
-        else:
-            self._probe_upstream_models = _default_probe_upstream_admin_status
+        self._injected_prober = probe_upstream_models
+
+        # Selectable profiles keyed by profile name; the configured one is always present.
+        self.catalog: dict[str, ProfileModel] = {
+            model.profile: model for model in config.model_catalog
+        }
+        configured = self.catalog.get(config.profile)
+        self.catalog[config.profile] = ProfileModel(
+            profile=config.profile,
+            hf_repo=config.default_model_id,
+            backend=configured.backend if configured else "",
+            llm_enabled=config.llm_enabled,
+            description=configured.description if configured else "",
+        )
+        self.active_profile: str = config.profile
+        self.pending_profile: str | None = None
+        self._switch_task: asyncio.Task[None] | None = None
+        # Set when an explicit stop joins a running switch shutdown, so the final
+        # status message reflects the stop rather than an upcoming reboot.
+        self._shutdown_reason_override: str | None = None
         self._resolve_ssh_keys = resolve_ssh_keys or (
             lambda: resolve_ssh_key_pair(config.ssh_pubkey_path)
         )
@@ -94,8 +114,45 @@ class ColabLifecycleManager:
         return self.state == STATE_READY
 
     @property
+    def active_model(self) -> ProfileModel:
+        return self.catalog[self.active_profile]
+
+    @property
+    def is_switching(self) -> bool:
+        return self._switch_task is not None and not self._switch_task.done()
+
+    @property
+    def is_serving(self) -> bool:
+        """Ready and not about to be torn down by a pending model switch."""
+        return self.is_ready and not self.is_switching
+
+    @property
+    def _probe_upstream_models(self) -> ModelProber:
+        if self._injected_prober is not None:
+            return self._injected_prober
+        if self.active_model.llm_enabled:
+            return _default_probe_upstream_models
+        return _default_probe_upstream_admin_status
+
+    @property
     def effective_model_id(self) -> str:
-        return self.upstream_model_id or self.config.default_model_id
+        return self.upstream_model_id or self.active_model.hf_repo
+
+    def profile_for_model(self, requested_model: str | None) -> str | None:
+        """Return the profile a requested model ID selects, or None for alias/unknown IDs."""
+        if not requested_model or requested_model == self.config.model_alias:
+            return None
+        for model in self.catalog.values():
+            if requested_model == model.model_id:
+                return model.profile
+        return None
+
+    def _model_ids_of_active_profile(self) -> set[str]:
+        return {
+            self.config.model_alias,
+            profile_model_id(self.active_profile),
+            self.active_model.hf_repo,
+        }
 
     def touch_activity(self) -> None:
         """Refresh last activity timestamp using the monotonic clock."""
@@ -129,7 +186,24 @@ class ColabLifecycleManager:
             "stage_message": self.stage_message,
             "session_name": self.config.session_name,
             "gpu": self.config.gpu,
-            "profile": self.config.profile,
+            "profile": self.active_profile,
+            "pending_profile": (
+                self.pending_profile
+                if self.is_switching or self.state == STATE_STOPPING
+                else None
+            ),
+            "switching": self.is_switching,
+            "available_profiles": [
+                {
+                    "profile": model.profile,
+                    "model_id": model.model_id,
+                    "hf_repo": model.hf_repo,
+                    "backend": model.backend,
+                    "description": model.description,
+                }
+                for model in self.catalog.values()
+                if model.llm_enabled
+            ],
             "idle_seconds": idle_seconds,
             "idle_timeout_seconds": self.config.idle_timeout_seconds,
             "startup_elapsed_seconds": startup_elapsed_seconds,
@@ -144,9 +218,10 @@ class ColabLifecycleManager:
     def get_fallback_models_payload(self) -> dict[str, Any]:
         """Return valid OpenAI /v1/models payload even when Colab is offline."""
         created = int(time.time())
-        ids: list[str] = [self.config.default_model_id]
-        if self.config.model_alias and self.config.model_alias not in ids:
-            ids.append(self.config.model_alias)
+        ids: list[str] = [self.active_model.hf_repo]
+        for extra in self.catalog_model_ids():
+            if extra not in ids:
+                ids.append(extra)
         return {
             "object": "list",
             "data": [
@@ -160,22 +235,116 @@ class ColabLifecycleManager:
             ],
         }
 
+    def catalog_model_ids(self) -> list[str]:
+        """Return the alias plus one selectable model ID per LLM-enabled profile."""
+        ids: list[str] = []
+        if self.config.model_alias:
+            ids.append(self.config.model_alias)
+        for model in self.catalog.values():
+            if model.llm_enabled and model.model_id not in ids:
+                ids.append(model.model_id)
+        return ids
+
     def resolve_upstream_model(self, requested_model: str | None) -> str | None:
-        """Map the configured model alias to the real upstream model ID when ready."""
+        """Map the alias or active profile's model IDs to the real upstream model ID."""
         if not requested_model:
             return self.upstream_model_id
         if (
-            requested_model == self.config.model_alias
+            requested_model in self._model_ids_of_active_profile()
             and self.upstream_model_id
             and self.upstream_model_id != requested_model
         ):
             return self.upstream_model_id
         return requested_model
 
-    async def ensure_starting(self) -> bool:
+    async def request_profile(self, profile: str) -> str:
+        """Select the profile serving the next requests.
+
+        Returns "active" when it is already the active profile (the caller proceeds
+        normally) or "switching" when a single-flight stop-then-start switch runs.
+        The latest requested profile wins when several switches overlap.
+        """
+        if profile not in self.catalog:
+            raise ValueError(f"未知的 profile：{profile}")
+        async with self._lock:
+            if self.is_switching:
+                self.pending_profile = profile
+                return "switching"
+            if profile == self.active_profile:
+                # Re-selecting the active profile cancels a retarget recorded while stopping.
+                self.pending_profile = None
+                return "active"
+            self.pending_profile = profile
+            if self.state == STATE_IDLE:
+                # Nothing is running: just retarget, the caller wakes it up.
+                self._apply_pending_profile()
+                return "active"
+            if self.state == STATE_STOPPING:
+                # An explicit stop is in progress: remember the target and apply it
+                # only after the stop succeeds; never boot from here.
+                return "active"
+            self.stage_message = (
+                f"正在切換模型至 {profile_model_id(profile)}，"
+                "將先關閉目前的 Colab 再以新設定重新開機..."
+            )
+            self._switch_task = asyncio.create_task(self._switch_flow())
+            return "switching"
+
+    async def _server_has_no_sessions(self) -> bool:
+        """True only when `colab sessions` reports zero assignments on the server.
+
+        Any listed assignment, including an unnamed `[?]` orphan left by an
+        interrupted `colab new`, may still bill, so it never counts as stopped.
+        """
+        try:
+            rc, out, _err = await self._run_command(["colab", "sessions"], 30.0)
+        except Exception as exc:
+            logger.debug("colab sessions check failed: %s", exc)
+            return False
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        # Tolerate CLI noise (update banners, "Pruned N stale..."), but every
+        # listed assignment, named or `[?]`, carries "| Hardware:".
+        return (
+            rc == 0
+            and NO_SERVER_SESSIONS_LINE in lines
+            and not any(ASSIGNMENT_LINE_MARKER in line for line in lines)
+        )
+
+    def _apply_pending_profile(self) -> None:
+        if self.pending_profile and self.pending_profile in self.catalog:
+            self.active_profile = self.pending_profile
+        self.pending_profile = None
+        self.upstream_model_id = None
+
+    async def _switch_flow(self) -> None:
+        try:
+            snapshot = await self.shutdown_colab(reason="switch")
+            async with self._lock:
+                if snapshot.get("state") != STATE_IDLE:
+                    # The old VM could not be stopped; never start a second one.
+                    target = self.pending_profile
+                    self.pending_profile = None
+                    self.stage_message = (
+                        f"切換至 {target} 前關閉 Colab 失敗，已取消切換，稍後將自動重試關機。"
+                    )
+                    return
+                self._apply_pending_profile()
+            await self.ensure_starting(from_switch=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Profile switch failed: %s", exc)
+            async with self._lock:
+                self.pending_profile = None
+                self.last_error = f"切換模型失敗：{exc}"
+
+    async def ensure_starting(self, from_switch: bool = False) -> bool:
         """Idempotently trigger the background Colab startup flow under single-flight lock."""
         async with self._lock:
             if self.state == STATE_READY:
+                return False
+            if self.is_switching and not from_switch:
+                # The switch flow starts the new profile itself once shutdown completes.
                 return False
             if (
                 self.state in STARTING_STATES
@@ -316,13 +485,13 @@ class ColabLifecycleManager:
             # Step 3: Generate in-memory 24-byte NODE_API_KEY and deploy Gateway
             await self._set_stage(
                 STATE_DEPLOYING_GATEWAY,
-                f"正在遠端同步程式碼並啟動 Gateway（Profile: {self.config.profile}）...",
+                f"正在遠端同步程式碼並啟動 Gateway（Profile: {self.active_profile}）...",
             )
             api_key = secrets.token_urlsafe(24)
             self.upstream_api_key = api_key
             remote_script = build_remote_bootstrap_script(
                 repo_url=self.config.repo_url,
-                profile=self.config.profile,
+                profile=self.active_profile,
                 auth_user=self.config.auth_user,
                 api_key=api_key,
                 hf_token=self.config.hf_token,
@@ -398,7 +567,7 @@ class ColabLifecycleManager:
                         self.upstream_model_id = (
                             model_ids[0]
                             if model_ids
-                            else self.config.default_model_id
+                            else self.active_model.hf_repo
                         )
                         self.state = STATE_READY
                         self.stage_message = (
@@ -460,7 +629,17 @@ class ColabLifecycleManager:
             rc, out, err = await self._run_command(
                 ["colab", "stop", "-s", self.config.session_name], 60.0
             )
-            if rc != 0:
+            if (
+                rc != 0
+                and "not found" in f"{out}\n{err}".lower()
+                and await self._server_has_no_sessions()
+            ):
+                logger.info(
+                    "colab stop -s %s returned %s but the session no longer exists; treating as stopped.",
+                    self.config.session_name,
+                    rc,
+                )
+            elif rc != 0:
                 stop_error = (err or out).strip() or f"exit code {rc}"
                 logger.warning(
                     "colab stop -s %s returned %s: %s",
@@ -483,23 +662,35 @@ class ColabLifecycleManager:
                 self.error_since = self._clock()
                 self.stage_message = "關機流程被中斷，稍後將自動重試關閉 Colab。"
                 self.last_error = "關機流程被中斷"
+                self._shutdown_reason_override = None
+                if not self.is_switching:
+                    self.pending_profile = None
 
         async with self._lock:
             self._startup_task = None
             self._shutdown_task = None
+            effective_reason = self._shutdown_reason_override or reason
+            self._shutdown_reason_override = None
             if stop_error:
                 # `colab stop` failed: the VM may still bill, so let the watchdog retry.
                 self.state = STATE_ERROR
                 self.error_since = self._clock()
                 self.stage_message = f"關閉 Colab 失敗，稍後將自動重試：{stop_error}"
+                if not self.is_switching:
+                    # F4: a retarget requested during this stop is dropped on failure.
+                    self.pending_profile = None
             else:
                 self.state = STATE_IDLE
                 self.error_since = None
-                self.stage_message = (
-                    "已因閒置自動關機，收到下一次請求時將重新喚醒。"
-                    if reason == "idle_timeout"
-                    else "Colab 已關機，待命中。"
-                )
+                if not self.is_switching and self.pending_profile:
+                    # F4: apply a retarget requested while stopping only once stopped.
+                    self._apply_pending_profile()
+                if effective_reason == "idle_timeout":
+                    self.stage_message = "已因閒置自動關機，收到下一次請求時將重新喚醒。"
+                elif effective_reason == "switch":
+                    self.stage_message = "已關閉舊的 Colab，正在以新模型設定重新開機..."
+                else:
+                    self.stage_message = "Colab 已關機，待命中。"
             self.last_error = stop_error
             self.started_at = None
             self.last_activity_at = None
@@ -513,6 +704,18 @@ class ColabLifecycleManager:
         new_task: asyncio.Task[dict[str, Any]] | None = None
 
         async with self._lock:
+            if (
+                reason != "switch"
+                and self.is_switching
+                and asyncio.current_task() is not self._switch_task
+            ):
+                # An explicit stop (e.g. manual) overrides a pending model switch:
+                # the switch must not boot a new VM after the user asked to stop.
+                assert self._switch_task is not None
+                self._switch_task.cancel()
+                self._switch_task = None
+                self.pending_profile = None
+                self._shutdown_reason_override = reason
             if (
                 self._shutdown_task is not None
                 and not self._shutdown_task.done()
@@ -624,6 +827,14 @@ class ColabLifecycleManager:
 
     async def close_local_resources(self) -> None:
         """Stop background tasks and local SSH tunnel without stopping remote Colab VM."""
+        if self._switch_task is not None and not self._switch_task.done():
+            self._switch_task.cancel()
+            try:
+                await self._switch_task
+            except asyncio.CancelledError:
+                pass
+            self._switch_task = None
+
         if self._watchdog_task is not None and not self._watchdog_task.done():
             self._watchdog_task.cancel()
             try:

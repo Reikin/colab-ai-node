@@ -115,11 +115,16 @@ def render_wakeup_status_html(config: LocalProxyConfig) -> str:
         <button class="danger" onclick="triggerStop()">立即關機</button>
         <button onclick="refreshStatus()">立即重新整理</button>
       </div>
+      <div class="btn-row">
+        <label for="profile-select">選擇模型：</label>
+        <select id="profile-select"></select>
+        <button class="primary" onclick="triggerSwitch()">以此模型開機／切換</button>
+      </div>
     </section>
 
     <section class="card">
       <div class="kv"><span>Session / GPU</span><strong>{safe_session} / {safe_gpu}</strong></div>
-      <div class="kv"><span>Profile</span><code>{safe_profile}</code></div>
+      <div class="kv"><span>Profile</span><code id="profile">{safe_profile}</code></div>
       <div class="kv"><span>預設模型</span><code id="model-id">{safe_model}</code></div>
       <div class="kv"><span>啟動已耗時</span><span id="startup-elapsed">-</span></div>
       <div class="kv"><span>閒置自動關機設定</span><span id="idle-info">-</span></div>
@@ -137,6 +142,11 @@ def render_wakeup_status_html(config: LocalProxyConfig) -> str:
           (data.state_label || data.state) + " (" + data.state + ")";
         document.getElementById("stage-message").textContent = data.stage_message || "";
         document.getElementById("model-id").textContent = data.model_id || "-";
+        document.getElementById("profile").textContent =
+          data.switching && data.pending_profile
+            ? data.profile + " → " + data.pending_profile + "（切換中）"
+            : (data.profile || "-");
+        renderProfileOptions(data.available_profiles || [], data.pending_profile || data.profile);
         document.getElementById("active-requests").textContent = String(data.active_requests ?? 0);
         document.getElementById("startup-elapsed").textContent =
           data.startup_elapsed_seconds != null ? Math.round(data.startup_elapsed_seconds) + " 秒" : "-";
@@ -161,6 +171,41 @@ def render_wakeup_status_html(config: LocalProxyConfig) -> str:
       }} catch (err) {{
         document.getElementById("stage-message").textContent = "查詢狀態失敗：" + err;
       }}
+    }}
+
+    let profileOptionsKey = "";
+    function renderProfileOptions(profiles, selected) {{
+      const select = document.getElementById("profile-select");
+      const key = profiles.map((p) => p.profile).join("|") + "#" + selected;
+      if (key === profileOptionsKey) return;
+      profileOptionsKey = key;
+      select.replaceChildren();
+      for (const p of profiles) {{
+        const option = document.createElement("option");
+        option.value = p.profile;
+        option.textContent = p.model_id + "（" + p.hf_repo + "）";
+        option.selected = p.profile === selected;
+        select.appendChild(option);
+      }}
+    }}
+
+    async function triggerSwitch() {{
+      const profile = document.getElementById("profile-select").value;
+      if (!profile) return;
+      const res = await fetch("/proxy/start", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ profile }}),
+      }});
+      if (!res.ok) {{
+        let detail = "HTTP " + res.status;
+        try {{ detail = (await res.json()).detail || detail; }} catch (e) {{}}
+        const errBox = document.getElementById("error-box");
+        errBox.textContent = "切換模型失敗：" + detail;
+        errBox.className = "error-box show";
+        return;
+      }}
+      await refreshStatus();
     }}
 
     async function triggerStart() {{

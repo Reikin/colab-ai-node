@@ -57,11 +57,16 @@ Google Colab L4 單卡可用 VRAM 約 **22.5 GB**，無法同時常駐 27B GGUF 
 - **OpenAI Base URL（本機 OpenCode / SDK）**：`http://127.0.0.1:8000/v1`（API Key 可填任意字串，代理由記憶體自動注入遠端 `NODE_API_KEY`；本機代理預設僅綁定 `127.0.0.1`，請勿在未加防護下直接改綁 `0.0.0.0` 對區網開放）
 - **OpenAI Base URL（Docker Open WebUI）**：`http://host.docker.internal:8000/v1`
 - **推薦模型名稱**：填入 Profile 預設模型或簡短別名 `colab-llm`（就緒後會自動映射至遠端實際載入的模型 ID）
+- **在介面選擇 LLM（模型選單）**：`/v1/models` 會列出 `colab-llm`（目前啟用中的模型）與每個啟用 LLM 的 Profile 對應的模型 ID：`colab-default`、`colab-llm-only`、`colab-vllm-moe`、`colab-llama-dense27b`。
+  - 在 Open WebUI／OpenCode 選擇不同的 `colab-<profile>` 後送出訊息，代理會立即回覆「切換中」，並在背景**先關閉目前的 Colab、再以該 Profile 重新開機**（約 5–8 分鐘）；並發多筆請求只會切換一次，切換期間以最後選擇的模型為準。
+  - 切換期間若手動執行 `/proxy/stop` 或 `proxy_down.ps1 -StopColab`，會取消切換、不會再開新機器。
+  - 開機中的狀態頁提供「選擇模型」下拉選單；也可呼叫 `POST /proxy/start`，內容為 `{"profile": "vllm-moe"}`。
+  - OpenCode 的模型清單來自 `opencode.json` 的 `models` 設定，要在 Orca 的 OpenCode bot 中選到其他模型，需把 `colab-vllm-moe` 等 ID 一併加入該 provider 的 `models`。
 - **即時狀態與控制面板**：瀏覽 `http://127.0.0.1:8000/admin`（開機中每 3 秒自動刷新並提供「立即開機／立即關機」按鈕，就緒後自動進入遠端 `/admin` 控制面板）
 - **管理 API**：
   - `GET /health`：代理健康檢查與目前 `colab_state`
   - `GET /proxy/status`：查詢喚醒階段、已等待秒數、閒置秒數與進行中請求數
-  - `POST /proxy/start`：手動立即觸發背景開機
+  - `POST /proxy/start`：手動立即觸發背景開機（可帶 `{"profile": "<profile>"}` 指定或切換模型）
   - `POST /proxy/stop`：手動立即關機（停止 SSH 轉發並執行 `colab stop`）
   - 上述兩個控制端點僅接受本機（loopback）來源，且 `Origin` 必須為空或本機位址，其他網站的頁面無法跨站觸發開關機（回 403）
 
@@ -228,6 +233,7 @@ uv run pytest
 - `tests/test_vram_manager.py`：互斥切換順序、卸載、`asyncio.Lock` 併發保護、無 GPU 降級與 `llama.cpp` Release / `cudart` 篩選
 - `tests/test_gateway.py`：控制面板、`/v1/*` 自動切換與 SSE 串流代理、`/v1/images/generations` 生圖流程、ComfyUI 根路徑轉導／代理與 WebSocket `/ws` 認證
 - `tests/test_local_proxy.py`：本機 Scale-to-Zero 自動喚醒代理狀態機（含 HTTP 404 重建）、單飛鎖、A 模式非串流與 SSE 秒回、模型別名映射、閒置自動關機 Watchdog 與上游斷線自癒
+- `tests/test_local_proxy_models.py`：模型選單（Profile 目錄探索、`/v1/models` 列出所有模型、閒置時直接以指定 Profile 開機、運行中單次切換、最後選擇優先、手動停機取消切換）
 - `tests/test_notebook_and_profiles.py`：Profile YAML、ComfyUI UI/API Workflow JSON、Colab Notebook、SSH 與本機 Proxy 啟動腳本、Docker Compose 與全 Repo 密鑰及 LF 換行掃描
 
 ---
